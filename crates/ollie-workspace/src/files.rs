@@ -98,6 +98,34 @@ mod local {
         Ok(fd.into())
     }
 
+    pub fn open_write_existing(
+        _root: &Path,
+        _path: &str,
+        pinned: &PinnedDirectory,
+        file_name: &str,
+    ) -> io::Result<File> {
+        // Check entry type before opening so FIFO/device nodes cannot block or trigger side effects.
+        let stat = statat(pinned.handle(), file_name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(invalid());
+        }
+        // Open directly relative to the pinned parent directory fd without O_TRUNC so a raced
+        // hardlink is never truncated before fstat verification.
+        let fd = openat(
+            pinned.handle(),
+            file_name,
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?;
+        let file: File = fd.into();
+        let meta = file.metadata()?;
+        if !meta.is_file() || std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+            return Err(invalid());
+        }
+        file.set_len(0)?;
+        Ok(file)
+    }
+
     pub fn visit(
         root: &Path,
         path: &str,
@@ -162,6 +190,27 @@ mod local {
 
     pub fn open_path(root: &Path, path: &str, directory: bool) -> io::Result<File> {
         pin(root, path, directory)?.pop().ok_or_else(invalid)
+    }
+
+    pub fn open_write_existing(
+        root: &Path,
+        path: &str,
+        _pinned: &PinnedDirectory,
+        _file_name: &str,
+    ) -> io::Result<File> {
+        let mut full = root.to_path_buf();
+        full.extend(path.split('/'));
+        let file = File::options()
+            .write(true)
+            .share_mode(3)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(&full)?;
+        let meta = file.metadata()?;
+        if meta.file_attributes() & REPARSE_POINT != 0 || !meta.is_file() || !single_link(&file)? {
+            return Err(invalid());
+        }
+        file.set_len(0)?;
+        Ok(file)
     }
 
     pub fn single_link(file: &File) -> io::Result<bool> {
@@ -376,7 +425,7 @@ pub fn preview(root: &Path, path: &str) -> io::Result<Preview> {
 }
 
 /// Safely overwrite an existing UTF-8 text file inside `root` after pinning its parent directory
-/// and rejecting symlinks, special files, NUL bytes, and payloads over 1 MiB.
+/// and rejecting symlinks, hardlinks, special files, NUL bytes, and payloads over 1 MiB.
 pub fn write_text_file(root: &Path, path: &str, content: &str) -> io::Result<u64> {
     use std::io::Write;
     check_path(path, false)?;
@@ -390,26 +439,12 @@ pub fn write_text_file(root: &Path, path: &str, content: &str) -> io::Result<u64
         Some((p, f)) => (p, f),
         None => ("", path),
     };
-    // Pin parent directory without following symlinks and verify the target is an existing regular file.
-    let _pinned = pin_directory(root, parent_rel)?;
-    let existing = local::open_path(root, path, false)?;
-    if !existing.metadata()?.is_file() {
-        return Err(invalid());
-    }
-    drop(existing);
-
-    let full = root.join(path);
-    let meta = std::fs::symlink_metadata(&full)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(invalid());
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(&full)?;
+    // Pin parent directory without following symlinks, then open the target directly relative to
+    // the pinned handle (Unix openat) without any path-based reopen TOCTOU window.
+    let pinned = pin_directory(root, parent_rel)?;
+    let mut file = local::open_write_existing(root, path, &pinned, file_name)?;
     file.write_all(content.as_bytes())?;
     file.flush()?;
-    let _ = file_name;
     Ok(content.len() as u64)
 }
 
@@ -579,5 +614,44 @@ mod tests {
         assert!(preview(root.path(), "ipc.sock").is_err());
         assert!(preview(root.path(), "file").is_err());
         assert!(preview(root.path(), "linked/private").is_err());
+    }
+
+    #[test]
+    fn write_text_file_overwrites_regular_files_and_rejects_links() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("src")).unwrap();
+        fs::write(root.path().join("src/app.ts"), "old content").unwrap();
+
+        let written = write_text_file(root.path(), "src/app.ts", "new content").unwrap();
+        assert_eq!(written, "new content".len() as u64);
+        assert_eq!(
+            fs::read_to_string(root.path().join("src/app.ts")).unwrap(),
+            "new content"
+        );
+
+        // Non-existent file, NUL bytes, and oversized writes are rejected.
+        assert!(write_text_file(root.path(), "src/missing.ts", "hi").is_err());
+        assert!(write_text_file(root.path(), "src/app.ts", "a\0b").is_err());
+        assert!(write_text_file(root.path(), "src/app.ts", &"x".repeat(MAX_WORKBENCH_WRITE + 1)).is_err());
+
+        // Hardlink to an outside file must be rejected without truncating the target.
+        let secret = outside.path().join("secret.txt");
+        fs::write(&secret, "keep-me-intact").unwrap();
+        let hardlinked = root.path().join("hard.txt");
+        fs::hard_link(&secret, &hardlinked).unwrap();
+        assert!(write_text_file(root.path(), "hard.txt", "overwrite").is_err());
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "keep-me-intact");
+
+        // Symlink file and symlinked parent directory must be rejected without modifying target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&secret, root.path().join("sym.txt")).unwrap();
+            symlink(outside.path(), root.path().join("linked_dir")).unwrap();
+            assert!(write_text_file(root.path(), "sym.txt", "overwrite").is_err());
+            assert!(write_text_file(root.path(), "linked_dir/secret.txt", "overwrite").is_err());
+            assert_eq!(fs::read_to_string(&secret).unwrap(), "keep-me-intact");
+        }
     }
 }

@@ -12,9 +12,9 @@ use ollie_workspace::{snapshot::snapshot_ref_for, DiffView};
 use std::time::Duration;
 use tokio::{
     io::{AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout},
+    process::Child,
     task::JoinSet,
-    time::{timeout, Instant},
+    time::{timeout, timeout_at, Instant},
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -107,9 +107,9 @@ pub(super) fn outcome(done: Finished) -> Result<AgentTurnOutcome, AgentError> {
 }
 
 struct Channel {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
+    child: Option<Child>,
+    input: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+    output: BufReader<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
 }
 
 impl Channel {
@@ -118,8 +118,10 @@ impl Channel {
     }
 
     fn from_child(mut child: Child) -> OllieResult<Self> {
-        let input = child.stdin.take().ok_or_else(protocol_error)?;
-        let output = BufReader::new(child.stdout.take().ok_or_else(protocol_error)?);
+        let input = Box::new(child.stdin.take().ok_or_else(protocol_error)?);
+        let stdout: Box<dyn tokio::io::AsyncRead + Send + Unpin> =
+            Box::new(child.stdout.take().ok_or_else(protocol_error)?);
+        let output = BufReader::new(stdout);
         if let Some(mut stderr) = child.stderr.take() {
             // Drain without retaining server banners, shell startup messages
             // or local SSH diagnostics that may contain credentials.
@@ -128,7 +130,7 @@ impl Channel {
             });
         }
         Ok(Self {
-            child,
+            child: Some(child),
             input,
             output,
         })
@@ -195,11 +197,10 @@ impl Channel {
 
     async fn finish(mut self) {
         drop(self.input);
-        if timeout(Duration::from_secs(2), self.child.wait())
-            .await
-            .is_err()
-        {
-            let _ = self.child.kill().await;
+        if let Some(mut child) = self.child.take() {
+            if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+                let _ = child.kill().await;
+            }
         }
     }
 }
@@ -1125,7 +1126,7 @@ impl RemoteAgentSession {
 
     pub(crate) async fn ping(&self) -> Result<(), String> {
         let mut guard = self.channel.lock().await;
-        let Some(ch) = guard.as_mut() else {
+        let Some(mut ch) = guard.take() else {
             return Err("SSH agent session closed.".into());
         };
         send(&mut ch.input, &AgentToolCommand::Ping)
@@ -1134,11 +1135,11 @@ impl RemoteAgentSession {
         match timeout(Duration::from_secs(20), read_frame::<_, AgentToolReply>(&mut ch.output))
             .await
         {
-            Ok(Ok(AgentToolReply::Pong)) => Ok(()),
-            _ => {
-                *guard = None;
-                Err("SSH agent heartbeat failed.".into())
+            Ok(Ok(AgentToolReply::Pong)) => {
+                *guard = Some(ch);
+                Ok(())
             }
+            _ => Err("SSH agent heartbeat failed.".into()),
         }
     }
 
@@ -1148,7 +1149,7 @@ impl RemoteAgentSession {
         cancel: &CancellationToken,
     ) -> Result<ollie_agent::tools::ToolOutput, String> {
         let mut guard = self.channel.lock().await;
-        let Some(ch) = guard.as_mut() else {
+        let Some(mut ch) = guard.take() else {
             return Err("SSH connection lost.".into());
         };
         let cmd = AgentToolCommand::RunRead {
@@ -1157,25 +1158,29 @@ impl RemoteAgentSession {
             arguments: call.arguments.clone(),
         };
         send(&mut ch.input, &cmd).await.map_err(|e| e.to_string())?;
-        let reply = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err("Cancelled".into()),
-            _ = self.session.revoked.cancelled() => return Err("SSH disconnected.".into()),
-            res = timeout(Duration::from_secs(60), read_frame::<_, AgentToolReply>(&mut ch.output)) => {
-                res.map_err(|_| "Remote tool request timed out.".to_owned())?
-                    .map_err(|_| "SSH connection lost during remote read.".to_owned())?
-            }
-        };
-        match reply {
-            AgentToolReply::Output { call_id, output } if call_id == call.id => Ok(output),
-            AgentToolReply::ToolError { call_id, message } if call_id == call.id => Err(message),
-            AgentToolReply::Fatal(msg) => {
-                *guard = None;
-                Err(msg)
-            }
-            _ => {
-                *guard = None;
-                Err("Unexpected response from remote ollie-agent.".into())
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let reply = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("Cancelled".into()),
+                _ = self.session.revoked.cancelled() => return Err("SSH disconnected.".into()),
+                res = timeout_at(deadline, read_frame::<_, AgentToolReply>(&mut ch.output)) => {
+                    res.map_err(|_| "Remote tool request timed out.".to_owned())?
+                        .map_err(|_| "SSH connection lost during remote read.".to_owned())?
+                }
+            };
+            match reply {
+                AgentToolReply::Pong => continue,
+                AgentToolReply::Output { call_id, output } if call_id == call.id => {
+                    *guard = Some(ch);
+                    return Ok(output);
+                }
+                AgentToolReply::ToolError { call_id, message } if call_id == call.id => {
+                    *guard = Some(ch);
+                    return Err(message);
+                }
+                AgentToolReply::Fatal(msg) => return Err(msg),
+                _ => return Err("Unexpected response from remote ollie-agent.".into()),
             }
         }
     }
@@ -1193,7 +1198,7 @@ impl RemoteAgentSession {
         String,
     > {
         let mut guard = self.channel.lock().await;
-        let Some(ch) = guard.as_mut() else {
+        let Some(mut ch) = guard.take() else {
             return Err("SSH connection lost.".into());
         };
         let cmd = AgentToolCommand::PrepareAction {
@@ -1202,30 +1207,34 @@ impl RemoteAgentSession {
             arguments: call.arguments.clone(),
         };
         send(&mut ch.input, &cmd).await.map_err(|e| e.to_string())?;
-        let reply = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err("Cancelled".into()),
-            _ = self.session.revoked.cancelled() => return Err("SSH disconnected.".into()),
-            res = timeout(Duration::from_secs(60), read_frame::<_, AgentToolReply>(&mut ch.output)) => {
-                res.map_err(|_| "Remote tool preparation timed out.".to_owned())?
-                    .map_err(|_| "SSH connection lost during remote tool preparation.".to_owned())?
-            }
-        };
-        match reply {
-            AgentToolReply::Prepared {
-                call_id,
-                kind,
-                input_summary,
-                approval,
-            } if call_id == call.id => Ok((kind, input_summary, approval)),
-            AgentToolReply::ToolError { call_id, message } if call_id == call.id => Err(message),
-            AgentToolReply::Fatal(msg) => {
-                *guard = None;
-                Err(msg)
-            }
-            _ => {
-                *guard = None;
-                Err("Unexpected response from remote ollie-agent.".into())
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let reply = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("Cancelled".into()),
+                _ = self.session.revoked.cancelled() => return Err("SSH disconnected.".into()),
+                res = timeout_at(deadline, read_frame::<_, AgentToolReply>(&mut ch.output)) => {
+                    res.map_err(|_| "Remote tool preparation timed out.".to_owned())?
+                        .map_err(|_| "SSH connection lost during remote tool preparation.".to_owned())?
+                }
+            };
+            match reply {
+                AgentToolReply::Pong => continue,
+                AgentToolReply::Prepared {
+                    call_id,
+                    kind,
+                    input_summary,
+                    approval,
+                } if call_id == call.id => {
+                    *guard = Some(ch);
+                    return Ok((kind, input_summary, approval));
+                }
+                AgentToolReply::ToolError { call_id, message } if call_id == call.id => {
+                    *guard = Some(ch);
+                    return Err(message);
+                }
+                AgentToolReply::Fatal(msg) => return Err(msg),
+                _ => return Err("Unexpected response from remote ollie-agent.".into()),
             }
         }
     }
@@ -1314,7 +1323,7 @@ impl RemoteAgentSession {
 
     pub(crate) async fn discard_action(&self, call_id: &str) {
         let mut guard = self.channel.lock().await;
-        let Some(ch) = guard.as_mut() else {
+        let Some(mut ch) = guard.take() else {
             return;
         };
         if send(
@@ -1326,14 +1335,18 @@ impl RemoteAgentSession {
         .await
         .is_err()
         {
-            *guard = None;
             return;
         }
-        if !matches!(
-            timeout(Duration::from_secs(10), read_frame::<_, AgentToolReply>(&mut ch.output)).await,
-            Ok(Ok(AgentToolReply::Discarded { .. }))
-        ) {
-            *guard = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match timeout_at(deadline, read_frame::<_, AgentToolReply>(&mut ch.output)).await {
+                Ok(Ok(AgentToolReply::Pong)) => continue,
+                Ok(Ok(AgentToolReply::Discarded { call_id: id })) if id == call_id => {
+                    *guard = Some(ch);
+                    return;
+                }
+                _ => return,
+            }
         }
     }
 
@@ -1462,5 +1475,186 @@ impl OllieEngine {
             seq: run.seq,
             worktree_path,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_mock_remote_session() -> (
+        RemoteAgentSession,
+        BufReader<tokio::io::DuplexStream>,
+        tokio::io::DuplexStream,
+    ) {
+        let (client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+        let (server_tx, client_rx) = tokio::io::duplex(64 * 1024);
+        let ch = Channel {
+            child: None,
+            input: Box::new(client_tx),
+            output: BufReader::new(Box::new(client_rx)),
+        };
+        let session = Arc::new(Session {
+            binding: SshBinding {
+                mcp_servers: Vec::new(),
+                proxy: None,
+                target: SshTarget {
+                    host: "mock".into(),
+                    user: None,
+                    port: None,
+                },
+                address: "mock".into(),
+                identity: "mock-id".into(),
+            },
+            revoked: CancellationToken::new(),
+            agents: Mutex::default(),
+            ollie_agent_version: Mutex::default(),
+            steering: Mutex::default(),
+        });
+        let remote_sess = RemoteAgentSession {
+            session,
+            channel: tokio::sync::Mutex::new(Some(ch)),
+            workspace: Workspace {
+                repo_root: "/repo".into(),
+                project_id: "proj_1".into(),
+                thread_id: "thr_1".into(),
+                default_branch: None,
+                worktree_path: Some("/repo".into()),
+                snapshot_edits: Default::default(),
+            },
+            seq: 1,
+            worktree_path: "/repo".into(),
+        };
+        (remote_sess, BufReader::new(server_rx), server_tx)
+    }
+
+    #[tokio::test]
+    async fn remote_agent_session_skips_interleaved_pong_frames_in_read_prepare_and_discard() {
+        let (sess, mut server_rx, mut server_tx) = make_mock_remote_session();
+        let peer = tokio::spawn(async move {
+            // 1. RunRead -> send late Pong first, then Output
+            let cmd: AgentToolCommand = read_frame(&mut server_rx).await.unwrap();
+            assert!(matches!(cmd, AgentToolCommand::RunRead { ref call_id, .. } if call_id == "c1"));
+            write_frame(&mut server_tx, &AgentToolReply::Pong)
+                .await
+                .unwrap();
+            write_frame(
+                &mut server_tx,
+                &AgentToolReply::Output {
+                    call_id: "c1".into(),
+                    output: ollie_agent::tools::ToolOutput {
+                        ok: true,
+                        content: "ok".into(),
+                        receipt: "ok".into(),
+                        files_read: vec![],
+                        files_modified: vec![],
+                        command_summary: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+            // 2. PrepareAction -> send late Pong first, then Prepared
+            let cmd: AgentToolCommand = read_frame(&mut server_rx).await.unwrap();
+            assert!(matches!(cmd, AgentToolCommand::PrepareAction { ref call_id, .. } if call_id == "c2"));
+            write_frame(&mut server_tx, &AgentToolReply::Pong)
+                .await
+                .unwrap();
+            write_frame(
+                &mut server_tx,
+                &AgentToolReply::Prepared {
+                    call_id: "c2".into(),
+                    kind: ollie_core::ToolCallKind::Edit,
+                    input_summary: "edit a.rs".into(),
+                    approval: None,
+                },
+            )
+            .await
+            .unwrap();
+
+            // 3. DiscardAction -> send late Pong first, then Discarded
+            let cmd: AgentToolCommand = read_frame(&mut server_rx).await.unwrap();
+            assert!(matches!(cmd, AgentToolCommand::DiscardAction { ref call_id } if call_id == "c2"));
+            write_frame(&mut server_tx, &AgentToolReply::Pong)
+                .await
+                .unwrap();
+            write_frame(
+                &mut server_tx,
+                &AgentToolReply::Discarded {
+                    call_id: "c2".into(),
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let cancel = CancellationToken::new();
+        let out = sess
+            .run_read(
+                &ollie_agent::tools::Call {
+                    id: "c1".into(),
+                    name: ollie_core::TOOL_READ_FILE.into(),
+                    arguments: "{}".into(),
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.content, "ok");
+
+        let (kind, summary, _) = sess
+            .prepare_action(
+                &ollie_agent::tools::Call {
+                    id: "c2".into(),
+                    name: ollie_core::TOOL_EDIT_FILE.into(),
+                    arguments: "{}".into(),
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(kind, ollie_core::ToolCallKind::Edit);
+        assert_eq!(summary, "edit a.rs");
+
+        sess.discard_action("c2").await;
+        assert!(
+            sess.channel.lock().await.is_some(),
+            "channel must remain alive after clean Pong-interleaved exchanges"
+        );
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_agent_session_discards_channel_on_cancellation() {
+        let (sess, mut server_rx, _server_tx) = make_mock_remote_session();
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let read_peer = tokio::spawn(async move {
+            let _cmd: AgentToolCommand = read_frame(&mut server_rx).await.unwrap();
+            cancel_clone.cancel();
+            // Keep server_tx alive so read_frame blocks until cancelled.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let err = sess
+            .run_read(
+                &ollie_agent::tools::Call {
+                    id: "c_cancel".into(),
+                    name: ollie_core::TOOL_READ_FILE.into(),
+                    arguments: "{}".into(),
+                },
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Cancelled");
+        assert!(
+            sess.channel.lock().await.is_none(),
+            "cancelled mid-RPC call must discard channel to prevent stream desync"
+        );
+        let follow_up_err = sess.ping().await.unwrap_err();
+        assert!(follow_up_err.contains("closed"));
+        read_peer.abort();
     }
 }

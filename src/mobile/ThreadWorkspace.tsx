@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
   Compass,
@@ -12,6 +12,7 @@ import type {
   AgentExecutionMode,
   ApprovalRequest,
   AttachmentRef,
+  CustomAgentConfig,
   ProjectRecord,
   PrototypeSummary,
   QuestionRequest,
@@ -37,6 +38,108 @@ import { RunningTurnBar } from "./RunningTurnBar.tsx";
 import { ToolTimeline } from "./ToolTimeline.tsx";
 
 export type ThreadSubTab = "chat" | "changes" | "prototype";
+
+interface MobileTurnItemProps {
+  turn: TurnRecord;
+  customAgents: CustomAgentConfig[];
+  onInspectChanges?: () => void;
+}
+
+const MobileTurnItem: React.FC<MobileTurnItemProps> = React.memo(
+  ({ turn, customAgents, onInspectChanges }) => {
+    const running = isTurnActive(turn);
+    const turnAgent = getAgentMeta(turn.agentId, customAgents);
+
+    return (
+      <article className="om-turn">
+        {/* User Prompt & Integrated Steering Addendum */}
+        {(turn.prompt || turn.attachments.length > 0 || turn.steeringNotes.length > 0) && (
+          <div className="om-user-wrap">
+            {turn.attachments.length > 0 && (
+              <div className="om-user-att-row">
+                {turn.attachments.map((att) => (
+                  <span key={att.attachmentId} className="om-badge">
+                    <ImageIcon size={11} />
+                    <span>{att.name}</span>
+                  </span>
+                ))}
+              </div>
+            )}
+            {(turn.prompt || turn.steeringNotes.length > 0) && (
+              <div
+                className={`om-user-bubble${turn.steeringNotes.length > 0 ? " has-steering" : ""}`}
+              >
+                {turn.prompt &&
+                  (turn.steeringNotes.length > 0 ? (
+                    <div className="om-user-prompt">{turn.prompt}</div>
+                  ) : (
+                    turn.prompt
+                  ))}
+                {turn.steeringNotes.length > 0 && (
+                  <div className={`om-steer-addendum${turn.prompt ? "" : " is-standalone"}`}>
+                    {turn.steeringNotes.map((note, idx) => {
+                      const steps = previewRevision(note);
+                      const suffix = turn.steeringNotes.length > 1 ? ` ${idx + 1}` : "";
+                      return (
+                        <div
+                          key={idx}
+                          className={`om-steer-row${steps.length > 0 ? " is-plan" : ""}`}
+                        >
+                          <span className="om-steer-badge">
+                            <Compass size={11} aria-hidden="true" />
+                            <span>
+                              {steps.length > 0 ? "调整计划" : "引导"}
+                              {suffix}
+                            </span>
+                          </span>
+                          {steps.length > 0 ? (
+                            <ol className="om-steer-plan-list">
+                              {steps.map((step, sIdx) => (
+                                <li key={sIdx}>{step}</li>
+                              ))}
+                            </ol>
+                          ) : (
+                            <span className="om-steer-text">{note}</span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Flush Left-Aligned Assistant Stream */}
+        <div className="om-assistant-block">
+          <div className="om-assistant-meta">
+            <MobileAgentGlyph agentId={turn.agentId} customAgents={customAgents} size={10} />
+            <strong>{turnAgent.name}</strong>
+            {turn.modelId && <span className="om-mono">{turn.modelId}</span>}
+            {turn.handoffFromAgentId && <span className="om-handoff-tag">接力</span>}
+            {running && <Loader2 size={11} className="om-spin" color="var(--om-blue)" />}
+          </div>
+
+          <ToolTimeline
+            toolCalls={turn.toolCalls}
+            reasoningText={turn.reasoningText}
+            planItems={turn.planItems}
+            isRunning={running}
+            hasAssistantText={turn.assistantText.trim().length > 0}
+            onInspectChanges={onInspectChanges}
+          />
+
+          {turn.assistantText && (
+            <MobileMarkdown content={turn.assistantText} streaming={running} />
+          )}
+
+          {turn.errorMessage && <div className="om-turn-error">{turn.errorMessage}</div>}
+        </div>
+      </article>
+    );
+  }
+);
 
 export interface ThreadWorkspaceProps {
   thread: ThreadRecord;
@@ -156,9 +259,16 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
   const [subTab, setSubTab] = useState<ThreadSubTab>("chat");
   const feedRef = useRef<HTMLDivElement>(null);
   const autoScrollRef = useRef(true);
+  const scrollRafRef = useRef<number | null>(null);
   const onEnsureDiffRef = useRef(onEnsureDiff);
   onEnsureDiffRef.current = onEnsureDiff;
   const isDraft = isMobileDraftThreadId(thread.threadId);
+  const hasProject = Boolean(project);
+
+  const handleOpenChangesTab = useCallback(() => {
+    setSubTab("changes");
+  }, []);
+  const inspectChangesCallback = hasProject ? handleOpenChangesTab : undefined;
 
   useEffect(() => {
     setSubTab("chat");
@@ -174,9 +284,20 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
 
   useEffect(() => {
     if (subTab !== "chat" || !autoScrollRef.current) return;
-    const el = feedRef.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
+    const rafId = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      if (!autoScrollRef.current) return;
+      const el = feedRef.current;
+      if (!el) return;
+      el.scrollTop = el.scrollHeight;
+    });
+    scrollRafRef.current = rafId;
+    return () => {
+      cancelAnimationFrame(rafId);
+      if (scrollRafRef.current === rafId) {
+        scrollRafRef.current = null;
+      }
+    };
   }, [turns, subTab, approvals.length, questions.length]);
 
   const activeTurn = useMemo(
@@ -318,110 +439,14 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
                 </div>
               </div>
             ) : (
-              turns.map((turn) => {
-                const running = isTurnActive(turn);
-                const turnAgent = getAgentMeta(turn.agentId, catalog.customAgents);
-                return (
-                  <article key={turn.turnId} className="om-turn">
-                    {/* User Prompt & Integrated Steering Addendum */}
-                    {(turn.prompt || turn.attachments.length > 0 || turn.steeringNotes.length > 0) && (
-                      <div className="om-user-wrap">
-                        {turn.attachments.length > 0 && (
-                          <div className="om-user-att-row">
-                            {turn.attachments.map((att) => (
-                              <span key={att.attachmentId} className="om-badge">
-                                <ImageIcon size={11} />
-                                <span>{att.name}</span>
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                        {(turn.prompt || turn.steeringNotes.length > 0) && (
-                          <div
-                            className={`om-user-bubble${turn.steeringNotes.length > 0 ? " has-steering" : ""}`}
-                          >
-                            {turn.prompt && (
-                              turn.steeringNotes.length > 0 ? (
-                                <div className="om-user-prompt">{turn.prompt}</div>
-                              ) : (
-                                turn.prompt
-                              )
-                            )}
-                            {turn.steeringNotes.length > 0 && (
-                              <div
-                                className={`om-steer-addendum${turn.prompt ? "" : " is-standalone"}`}
-                              >
-                                {turn.steeringNotes.map((note, idx) => {
-                                  const steps = previewRevision(note);
-                                  const suffix =
-                                    turn.steeringNotes.length > 1 ? ` ${idx + 1}` : "";
-                                  return (
-                                    <div
-                                      key={idx}
-                                      className={`om-steer-row${steps.length > 0 ? " is-plan" : ""}`}
-                                    >
-                                      <span className="om-steer-badge">
-                                        <Compass size={11} aria-hidden="true" />
-                                        <span>
-                                          {steps.length > 0 ? "调整计划" : "引导"}
-                                          {suffix}
-                                        </span>
-                                      </span>
-                                      {steps.length > 0 ? (
-                                        <ol className="om-steer-plan-list">
-                                          {steps.map((step, sIdx) => (
-                                            <li key={sIdx}>{step}</li>
-                                          ))}
-                                        </ol>
-                                      ) : (
-                                        <span className="om-steer-text">{note}</span>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Flush Left-Aligned Assistant Stream */}
-                    <div className="om-assistant-block">
-                      <div className="om-assistant-meta">
-                        <MobileAgentGlyph
-                          agentId={turn.agentId}
-                          customAgents={catalog.customAgents}
-                          size={10}
-                        />
-                        <strong>{turnAgent.name}</strong>
-                        {turn.modelId && <span className="om-mono">{turn.modelId}</span>}
-                        {turn.handoffFromAgentId && (
-                          <span className="om-handoff-tag">接力</span>
-                        )}
-                        {running && <Loader2 size={11} className="om-spin" color="var(--om-blue)" />}
-                      </div>
-
-                      <ToolTimeline
-                        toolCalls={turn.toolCalls}
-                        reasoningText={turn.reasoningText}
-                        planItems={turn.planItems}
-                        isRunning={running}
-                        hasAssistantText={turn.assistantText.trim().length > 0}
-                        onInspectChanges={project ? () => setSubTab("changes") : undefined}
-                      />
-
-                      {turn.assistantText && (
-                        <MobileMarkdown content={turn.assistantText} streaming={running} />
-                      )}
-
-                      {turn.errorMessage && (
-                        <div className="om-turn-error">{turn.errorMessage}</div>
-                      )}
-                    </div>
-                  </article>
-                );
-              })
+              turns.map((turn) => (
+                <MobileTurnItem
+                  key={turn.turnId}
+                  turn={turn}
+                  customAgents={catalog.customAgents}
+                  onInspectChanges={inspectChangesCallback}
+                />
+              ))
             )}
           </div>
 
@@ -482,9 +507,7 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
             onSteerQueued={onSteerQueued}
             onReplaceQueued={onReplaceQueued}
             onApplyQueueSettings={onApplyQueueSettings}
-            onOpenChangesTab={() => {
-              if (project) setSubTab("changes");
-            }}
+            onOpenChangesTab={handleOpenChangesTab}
             onCreateNewThread={onCreateNewThread}
           />
         </>

@@ -88,6 +88,46 @@ const completedProjections = new WeakMap<TrajectoryTurn, {
 }>();
 const pageSummaries = new WeakMap<ThreadTrajectoryResponse, ThreadTrajectorySummary>();
 
+// Cache immutable completed step rows inside a running turn so 60fps streaming
+// deltas do not re-project earlier completed steps or tool calls.
+type CachedRowEntry = {
+  turnId: string;
+  turnSeq: number;
+  turnStatus: TurnStatus;
+  hasSnapshot: boolean;
+  agentId: string;
+  modelId: string | null;
+  prompt?: string;
+  attachments?: TurnRecord["attachments"];
+  row: TrajectoryRow;
+};
+const completedStepRowCache = new WeakMap<TrajectoryStep, CachedRowEntry>();
+const completedToolRowCache = new WeakMap<ToolCallRecord, CachedRowEntry>();
+
+function matchCachedRow(
+  entry: CachedRowEntry | undefined,
+  turn: TrajectoryTurn,
+  checkPrompt = false
+): TrajectoryRow | null {
+  if (
+    !entry ||
+    entry.turnId !== turn.turnId ||
+    entry.turnSeq !== turn.seq ||
+    entry.turnStatus !== turn.status ||
+    entry.hasSnapshot !== turn.hasSnapshot ||
+    entry.agentId !== turn.agentId ||
+    entry.modelId !== turn.modelId
+  ) {
+    return null;
+  }
+  if (checkPrompt && (entry.prompt !== turn.prompt || entry.attachments !== turn.attachments)) {
+    return null;
+  }
+  return entry.row;
+}
+
+const EMPTY_MATCHED_IDS: ReadonlySet<string> = new Set();
+
 function parseDurationMs(start: string, end?: string | null): number | null {
   if (!start || !end) return null;
   const s = Date.parse(start);
@@ -395,220 +435,289 @@ export function buildTrajectoryViewModel(
     let firstInTurn = true;
     const emittedToolIds = new Set<string>();
 
-    const pushRow = (row: Omit<TrajectoryRow, "isFirstInTurn">) => {
-      rows.push({ ...row, isFirstInTurn: firstInTurn });
+    const pushRow = (row: Omit<TrajectoryRow, "isFirstInTurn">): TrajectoryRow => {
+      const built: TrajectoryRow = { ...row, isFirstInTurn: firstInTurn };
+      rows.push(built);
       firstInTurn = false;
+      return built;
     };
+
+    const pushCachedOrBuild = (
+      cached: TrajectoryRow | null,
+      build: () => Omit<TrajectoryRow, "isFirstInTurn">,
+      store: (row: TrajectoryRow) => void
+    ) => {
+      if (cached) {
+        rows.push(cached.isFirstInTurn === firstInTurn ? cached : { ...cached, isFirstInTurn: firstInTurn });
+        firstInTurn = false;
+        return;
+      }
+      const built = pushRow(build());
+      store(built);
+    };
+
+    const cacheEntryFor = (row: TrajectoryRow, includePrompt = false): CachedRowEntry => ({
+      turnId: turn.turnId,
+      turnSeq: turn.seq,
+      turnStatus: turn.status,
+      hasSnapshot: turn.hasSnapshot,
+      agentId: turn.agentId,
+      modelId: turn.modelId,
+      ...(includePrompt ? { prompt: turn.prompt, attachments: turn.attachments } : {}),
+      row,
+    });
 
     const hasExplicitModelCalls = turn.steps.some((s) => s.kind === "model_call");
 
     for (const step of turn.steps) {
       if (step.kind === "system") {
-        const primary = oneLine(step.summary);
-        const detail = step.detail ?? step.summary;
-        pushRow({
-          rowId: `${turn.turnId}:${step.id}`,
-          turnId: turn.turnId,
-          turnSeq: turn.seq,
-          turnStatus: turn.status,
-          hasSnapshot: turn.hasSnapshot,
-          agentId: turn.agentId,
-          modelId: turn.modelId,
-          lane: "input",
-          badge: "system",
-          isError: false,
-          isRunning: false,
-          primaryText: primary,
-          secondaryText: "",
-          detailText: detail,
-          timestamp: step.timestamp,
-          completedAt: null,
-          durationMs: null,
-          searchHaystack: `system 系统 ${primary} ${detail}`.toLowerCase(),
-        });
+        pushCachedOrBuild(
+          matchCachedRow(completedStepRowCache.get(step), turn),
+          () => {
+            const primary = oneLine(step.summary);
+            const detail = step.detail ?? step.summary;
+            return {
+              rowId: `${turn.turnId}:${step.id}`,
+              turnId: turn.turnId,
+              turnSeq: turn.seq,
+              turnStatus: turn.status,
+              hasSnapshot: turn.hasSnapshot,
+              agentId: turn.agentId,
+              modelId: turn.modelId,
+              lane: "input",
+              badge: "system",
+              isError: false,
+              isRunning: false,
+              primaryText: primary,
+              secondaryText: "",
+              detailText: detail,
+              timestamp: step.timestamp,
+              completedAt: null,
+              durationMs: null,
+              searchHaystack: `system 系统 ${primary} ${detail}`.toLowerCase(),
+            };
+          },
+          (row) => completedStepRowCache.set(step, cacheEntryFor(row))
+        );
       } else if (step.kind === "context") {
-        const primary = oneLine(step.summary);
-        const detail = step.detail ?? step.summary;
-        pushRow({
-          rowId: `${turn.turnId}:${step.id}`,
-          turnId: turn.turnId,
-          turnSeq: turn.seq,
-          turnStatus: turn.status,
-          hasSnapshot: turn.hasSnapshot,
-          agentId: turn.agentId,
-          modelId: turn.modelId,
-          lane: "input",
-          badge: "context",
-          isError: false,
-          isRunning: false,
-          primaryText: primary,
-          secondaryText: "",
-          detailText: detail,
-          timestamp: step.timestamp,
-          completedAt: null,
-          durationMs: null,
-          searchHaystack: `context 上下文 ${step.event} ${primary} ${detail}`.toLowerCase(),
-        });
+        pushCachedOrBuild(
+          matchCachedRow(completedStepRowCache.get(step), turn),
+          () => {
+            const primary = oneLine(step.summary);
+            const detail = step.detail ?? step.summary;
+            return {
+              rowId: `${turn.turnId}:${step.id}`,
+              turnId: turn.turnId,
+              turnSeq: turn.seq,
+              turnStatus: turn.status,
+              hasSnapshot: turn.hasSnapshot,
+              agentId: turn.agentId,
+              modelId: turn.modelId,
+              lane: "input",
+              badge: "context",
+              isError: false,
+              isRunning: false,
+              primaryText: primary,
+              secondaryText: "",
+              detailText: detail,
+              timestamp: step.timestamp,
+              completedAt: null,
+              durationMs: null,
+              searchHaystack: `context 上下文 ${step.event} ${primary} ${detail}`.toLowerCase(),
+            };
+          },
+          (row) => completedStepRowCache.set(step, cacheEntryFor(row))
+        );
       } else if (step.kind === "user") {
-        const attachmentTag =
-          turn.attachments.length > 0
-            ? ` [${turn.attachments.map((a) => a.name).join(", ")}]`
-            : "";
-        const primary = oneLine(turn.prompt || attachmentTag.trim());
-        const detail = `${turn.prompt}${attachmentTag ? `\n\nAttachments:${attachmentTag}` : ""}`;
-        pushRow({
-          rowId: `${turn.turnId}:${step.id}`,
-          turnId: turn.turnId,
-          turnSeq: turn.seq,
-          turnStatus: turn.status,
-          hasSnapshot: turn.hasSnapshot,
-          agentId: turn.agentId,
-          modelId: turn.modelId,
-          lane: "input",
-          badge: "user",
-          isError: false,
-          isRunning: false,
-          primaryText: primary,
-          secondaryText: "",
-          detailText: detail,
-          timestamp: step.timestamp,
-          completedAt: null,
-          durationMs: null,
-          searchHaystack: `user 用户 ${turn.prompt} ${attachmentTag}`.toLowerCase(),
-        });
+        pushCachedOrBuild(
+          matchCachedRow(completedStepRowCache.get(step), turn, true),
+          () => {
+            const attachmentTag =
+              turn.attachments.length > 0
+                ? ` [${turn.attachments.map((a) => a.name).join(", ")}]`
+                : "";
+            const primary = oneLine(turn.prompt || attachmentTag.trim());
+            const detail = `${turn.prompt}${attachmentTag ? `\n\nAttachments:${attachmentTag}` : ""}`;
+            return {
+              rowId: `${turn.turnId}:${step.id}`,
+              turnId: turn.turnId,
+              turnSeq: turn.seq,
+              turnStatus: turn.status,
+              hasSnapshot: turn.hasSnapshot,
+              agentId: turn.agentId,
+              modelId: turn.modelId,
+              lane: "input",
+              badge: "user",
+              isError: false,
+              isRunning: false,
+              primaryText: primary,
+              secondaryText: "",
+              detailText: detail,
+              timestamp: step.timestamp,
+              completedAt: null,
+              durationMs: null,
+              searchHaystack: `user 用户 ${turn.prompt} ${attachmentTag}`.toLowerCase(),
+            };
+          },
+          (row) => completedStepRowCache.set(step, cacheEntryFor(row, true))
+        );
       } else if (step.kind === "model_call") {
         summary.modelSteps += 1;
         if (step.isError) summary.errorCount += 1;
-        const toolNames = step.toolNames ?? [];
-        const returnedTools = step.returnedTools ?? [];
-        const metaBits: string[] = [shortProtocol(step.protocol)];
-        if (step.effort) metaBits.push(step.effort);
-        if (toolNames.length > 0) metaBits.push(`${toolNames.length} tools`);
-        if (step.hasImage) metaBits.push("+image");
-        if (step.inputTokens != null && step.inputTokens > 0) {
-          const tokStr = `in ${step.estimatedTokens ? "~" : ""}${formatCompactTokens(step.inputTokens)}`;
-          metaBits.push(
-            step.cacheReadTokens && step.cacheReadTokens > 0
-              ? `${tokStr} (cache ${formatCompactTokens(step.cacheReadTokens)})`
-              : tokStr
-          );
-        }
-        const toolName = `#${step.step} ${step.model}`;
-        const toolArgs = metaBits.join(" · ");
-        const outBits: string[] = [];
-        if (step.responseSummary) outBits.push(oneLine(step.responseSummary, 180));
-        if (step.outputTokens != null && step.outputTokens > 0) {
-          outBits.push(`out ${formatCompactTokens(step.outputTokens)}`);
-        }
-        const secondary = outBits.join(" · ");
-        const primaryText = `${toolName} ${toolArgs}`;
-        const isRun = turnIsRunning && !step.completedAt;
-        pushRow({
-          rowId: `${turn.turnId}:${step.id}`,
-          turnId: turn.turnId,
-          turnSeq: turn.seq,
-          turnStatus: turn.status,
-          hasSnapshot: turn.hasSnapshot,
-          agentId: turn.agentId,
-          modelId: turn.modelId,
-          lane: "model",
-          badge: "model",
-          isError: !!step.isError,
-          isRunning: isRun,
-          primaryText,
-          toolName,
-          toolArgs,
-          secondaryText: secondary,
-          detailText: step.requestPreview ?? "",
-          timestamp: step.startedAt,
-          completedAt: step.completedAt ?? null,
-          durationMs: parseDurationMs(step.startedAt, step.completedAt),
-          modelCall: {
-            step: step.step,
-            model: step.model,
-            protocol: step.protocol,
-            effort: step.effort ?? null,
-            toolNames,
-            hasImage: !!step.hasImage,
-            messageCount: step.messageCount ?? 0,
-            inputTokens: step.inputTokens ?? null,
-            cacheReadTokens: step.cacheReadTokens ?? null,
-            outputTokens: step.outputTokens ?? null,
-            estimatedTokens: !!step.estimatedTokens,
-            responseSummary: step.responseSummary ?? null,
-            returnedTools,
-            requestPreview: step.requestPreview ?? null,
+        const canCache = Boolean(step.completedAt);
+        pushCachedOrBuild(
+          canCache ? matchCachedRow(completedStepRowCache.get(step), turn) : null,
+          () => {
+            const toolNames = step.toolNames ?? [];
+            const returnedTools = step.returnedTools ?? [];
+            const metaBits: string[] = [shortProtocol(step.protocol)];
+            if (step.effort) metaBits.push(step.effort);
+            if (toolNames.length > 0) metaBits.push(`${toolNames.length} tools`);
+            if (step.hasImage) metaBits.push("+image");
+            if (step.inputTokens != null && step.inputTokens > 0) {
+              const tokStr = `in ${step.estimatedTokens ? "~" : ""}${formatCompactTokens(step.inputTokens)}`;
+              metaBits.push(
+                step.cacheReadTokens && step.cacheReadTokens > 0
+                  ? `${tokStr} (cache ${formatCompactTokens(step.cacheReadTokens)})`
+                  : tokStr
+              );
+            }
+            const toolName = `#${step.step} ${step.model}`;
+            const toolArgs = metaBits.join(" · ");
+            const outBits: string[] = [];
+            if (step.responseSummary) outBits.push(oneLine(step.responseSummary, 180));
+            if (step.outputTokens != null && step.outputTokens > 0) {
+              outBits.push(`out ${formatCompactTokens(step.outputTokens)}`);
+            }
+            const secondary = outBits.join(" · ");
+            const primaryText = `${toolName} ${toolArgs}`;
+            const isRun = turnIsRunning && !step.completedAt;
+            return {
+              rowId: `${turn.turnId}:${step.id}`,
+              turnId: turn.turnId,
+              turnSeq: turn.seq,
+              turnStatus: turn.status,
+              hasSnapshot: turn.hasSnapshot,
+              agentId: turn.agentId,
+              modelId: turn.modelId,
+              lane: "model",
+              badge: "model",
+              isError: !!step.isError,
+              isRunning: isRun,
+              primaryText,
+              toolName,
+              toolArgs,
+              secondaryText: secondary,
+              detailText: step.requestPreview ?? "",
+              timestamp: step.startedAt,
+              completedAt: step.completedAt ?? null,
+              durationMs: parseDurationMs(step.startedAt, step.completedAt),
+              modelCall: {
+                step: step.step,
+                model: step.model,
+                protocol: step.protocol,
+                effort: step.effort ?? null,
+                toolNames,
+                hasImage: !!step.hasImage,
+                messageCount: step.messageCount ?? 0,
+                inputTokens: step.inputTokens ?? null,
+                cacheReadTokens: step.cacheReadTokens ?? null,
+                outputTokens: step.outputTokens ?? null,
+                estimatedTokens: !!step.estimatedTokens,
+                responseSummary: step.responseSummary ?? null,
+                returnedTools,
+                requestPreview: step.requestPreview ?? null,
+              },
+              searchHaystack: `model 模型 ${step.model} ${step.protocol} ${toolNames.join(" ")} ${step.responseSummary ?? ""} ${step.requestPreview ?? ""}`.toLowerCase(),
+            };
           },
-          searchHaystack: `model 模型 ${step.model} ${step.protocol} ${toolNames.join(" ")} ${step.responseSummary ?? ""} ${step.requestPreview ?? ""}`.toLowerCase(),
-        });
+          (row) => {
+            if (canCache) completedStepRowCache.set(step, cacheEntryFor(row));
+          }
+        );
       } else if (step.kind === "assistant") {
         if (!step.text.trim()) continue;
         if (!hasExplicitModelCalls) summary.modelSteps += 1;
-        const primary = oneLine(step.text);
-        pushRow({
-          rowId: `${turn.turnId}:${step.id}`,
-          turnId: turn.turnId,
-          turnSeq: turn.seq,
-          turnStatus: turn.status,
-          hasSnapshot: turn.hasSnapshot,
-          agentId: turn.agentId,
-          modelId: turn.modelId,
-          lane: "model",
-          badge: "assistant",
-          assistantPhase: step.phase,
-          isError: false,
-          isRunning: turnIsRunning && !step.completedAt,
-          primaryText: primary,
-          secondaryText: "",
-          detailText: step.text,
-          timestamp: step.startedAt,
-          completedAt: step.completedAt ?? null,
-          durationMs: parseDurationMs(step.startedAt, step.completedAt),
-          searchHaystack: `ollie assistant 助手 ${step.phase} ${step.text}`.toLowerCase(),
-        });
+        const canCache = Boolean(step.completedAt);
+        pushCachedOrBuild(
+          canCache ? matchCachedRow(completedStepRowCache.get(step), turn) : null,
+          () => ({
+            rowId: `${turn.turnId}:${step.id}`,
+            turnId: turn.turnId,
+            turnSeq: turn.seq,
+            turnStatus: turn.status,
+            hasSnapshot: turn.hasSnapshot,
+            agentId: turn.agentId,
+            modelId: turn.modelId,
+            lane: "model",
+            badge: "assistant",
+            assistantPhase: step.phase,
+            isError: false,
+            isRunning: turnIsRunning && !step.completedAt,
+            primaryText: oneLine(step.text),
+            secondaryText: "",
+            detailText: step.text,
+            timestamp: step.startedAt,
+            completedAt: step.completedAt ?? null,
+            durationMs: parseDurationMs(step.startedAt, step.completedAt),
+            searchHaystack: `ollie assistant 助手 ${step.phase} ${step.text}`.toLowerCase(),
+          }),
+          (row) => {
+            if (canCache) completedStepRowCache.set(step, cacheEntryFor(row));
+          }
+        );
       } else if (step.kind === "tool") {
         const call = callById.get(step.callId);
         if (!call || emittedToolIds.has(call.callId)) continue;
         emittedToolIds.add(call.callId);
-        const isSub = !!call.parentCallId;
-        const isErr = call.status === "failed" || call.status === "denied";
-        const isRun = turnIsRunning && call.status === "running";
-        const { toolName, toolArgs, primaryText: left } = splitToolCallDisplay(
-          call.name,
-          call.inputSummary
+        const canCache = call.status !== "running";
+        pushCachedOrBuild(
+          canCache ? matchCachedRow(completedToolRowCache.get(call), turn) : null,
+          () => {
+            const isSub = !!call.parentCallId;
+            const isErr = call.status === "failed" || call.status === "denied";
+            const isRun = turnIsRunning && call.status === "running";
+            const { toolName, toolArgs, primaryText: left } = splitToolCallDisplay(
+              call.name,
+              call.inputSummary
+            );
+            const formattedOut = formatToolOutputPreview(call.outputPreview);
+            const right = formattedOut.summary
+              ? formattedOut.summary
+              : call.status === "denied"
+                ? "Error: denied by user"
+                : isRun
+                  ? "running…"
+                  : "";
+            return {
+              rowId: `${turn.turnId}:tool:${call.callId}`,
+              turnId: turn.turnId,
+              turnSeq: turn.seq,
+              turnStatus: turn.status,
+              hasSnapshot: turn.hasSnapshot,
+              agentId: turn.agentId,
+              modelId: turn.modelId,
+              lane: "tool",
+              badge: isSub ? "sub_tool" : "tool",
+              isError: isErr,
+              isRunning: isRun,
+              primaryText: left,
+              toolName,
+              toolArgs,
+              hasScreenshot: formattedOut.hasScreenshot,
+              secondaryText: right,
+              detailText: call.outputPreview,
+              timestamp: call.startedAt,
+              completedAt: call.completedAt,
+              durationMs: parseDurationMs(call.startedAt, call.completedAt),
+              toolCall: call,
+              searchHaystack: `${isSub ? "sub_tool 子工具" : "tool 工具"} ${call.name.startsWith("ollie_tool_") ? "ollie_tool builtin 内置工具" : call.name.startsWith("ollie_mcp_") ? "ollie_mcp mcp 外部mcp" : ""} ${call.name} ${call.inputSummary} ${call.outputPreview} ${call.status}`.toLowerCase(),
+            };
+          },
+          (row) => {
+            if (canCache) completedToolRowCache.set(call, cacheEntryFor(row));
+          }
         );
-        const formattedOut = formatToolOutputPreview(call.outputPreview);
-        const right = formattedOut.summary
-          ? formattedOut.summary
-          : call.status === "denied"
-            ? "Error: denied by user"
-            : isRun
-              ? "running…"
-              : "";
-        pushRow({
-          rowId: `${turn.turnId}:tool:${call.callId}`,
-          turnId: turn.turnId,
-          turnSeq: turn.seq,
-          turnStatus: turn.status,
-          hasSnapshot: turn.hasSnapshot,
-          agentId: turn.agentId,
-          modelId: turn.modelId,
-          lane: "tool",
-          badge: isSub ? "sub_tool" : "tool",
-          isError: isErr,
-          isRunning: isRun,
-          primaryText: left,
-          toolName,
-          toolArgs,
-          hasScreenshot: formattedOut.hasScreenshot,
-          secondaryText: right,
-          detailText: call.outputPreview,
-          timestamp: call.startedAt,
-          completedAt: call.completedAt,
-          durationMs: parseDurationMs(call.startedAt, call.completedAt),
-          toolCall: call,
-          searchHaystack: `${isSub ? "sub_tool 子工具" : "tool 工具"} ${call.name.startsWith("ollie_tool_") ? "ollie_tool builtin 内置工具" : call.name.startsWith("ollie_mcp_") ? "ollie_mcp mcp 外部mcp" : ""} ${call.name} ${call.inputSummary} ${call.outputPreview} ${call.status}`.toLowerCase(),
-        });
       }
     }
 
@@ -616,45 +725,54 @@ export function buildTrajectoryViewModel(
     for (const call of turn.toolCalls) {
       if (emittedToolIds.has(call.callId)) continue;
       emittedToolIds.add(call.callId);
-      const isSub = !!call.parentCallId;
-      const isErr = call.status === "failed" || call.status === "denied";
-      const isRun = turnIsRunning && call.status === "running";
-      const { toolName, toolArgs, primaryText: left } = splitToolCallDisplay(
-        call.name,
-        call.inputSummary
+      const canCache = call.status !== "running";
+      pushCachedOrBuild(
+        canCache ? matchCachedRow(completedToolRowCache.get(call), turn) : null,
+        () => {
+          const isSub = !!call.parentCallId;
+          const isErr = call.status === "failed" || call.status === "denied";
+          const isRun = turnIsRunning && call.status === "running";
+          const { toolName, toolArgs, primaryText: left } = splitToolCallDisplay(
+            call.name,
+            call.inputSummary
+          );
+          const formattedOut = formatToolOutputPreview(call.outputPreview);
+          const right = formattedOut.summary
+            ? formattedOut.summary
+            : call.status === "denied"
+              ? "Error: denied by user"
+              : isRun
+                ? "running…"
+                : "";
+          return {
+            rowId: `${turn.turnId}:tool:${call.callId}`,
+            turnId: turn.turnId,
+            turnSeq: turn.seq,
+            turnStatus: turn.status,
+            hasSnapshot: turn.hasSnapshot,
+            agentId: turn.agentId,
+            modelId: turn.modelId,
+            lane: "tool",
+            badge: isSub ? "sub_tool" : "tool",
+            isError: isErr,
+            isRunning: isRun,
+            primaryText: left,
+            toolName,
+            toolArgs,
+            hasScreenshot: formattedOut.hasScreenshot,
+            secondaryText: right,
+            detailText: call.outputPreview,
+            timestamp: call.startedAt,
+            completedAt: call.completedAt,
+            durationMs: parseDurationMs(call.startedAt, call.completedAt),
+            toolCall: call,
+            searchHaystack: `${isSub ? "sub_tool 子工具" : "tool 工具"} ${call.name.startsWith("ollie_tool_") ? "ollie_tool builtin 内置工具" : call.name.startsWith("ollie_mcp_") ? "ollie_mcp mcp 外部mcp" : ""} ${call.name} ${call.inputSummary} ${call.outputPreview} ${call.status}`.toLowerCase(),
+          };
+        },
+        (row) => {
+          if (canCache) completedToolRowCache.set(call, cacheEntryFor(row));
+        }
       );
-      const formattedOut = formatToolOutputPreview(call.outputPreview);
-      const right = formattedOut.summary
-        ? formattedOut.summary
-        : call.status === "denied"
-          ? "Error: denied by user"
-          : isRun
-            ? "running…"
-            : "";
-      pushRow({
-        rowId: `${turn.turnId}:tool:${call.callId}`,
-        turnId: turn.turnId,
-        turnSeq: turn.seq,
-        turnStatus: turn.status,
-        hasSnapshot: turn.hasSnapshot,
-        agentId: turn.agentId,
-        modelId: turn.modelId,
-        lane: "tool",
-        badge: isSub ? "sub_tool" : "tool",
-        isError: isErr,
-        isRunning: isRun,
-        primaryText: left,
-        toolName,
-        toolArgs,
-        hasScreenshot: formattedOut.hasScreenshot,
-        secondaryText: right,
-        detailText: call.outputPreview,
-        timestamp: call.startedAt,
-        completedAt: call.completedAt,
-        durationMs: parseDurationMs(call.startedAt, call.completedAt),
-        toolCall: call,
-        searchHaystack: `${isSub ? "sub_tool 子工具" : "tool 工具"} ${call.name.startsWith("ollie_tool_") ? "ollie_tool builtin 内置工具" : call.name.startsWith("ollie_mcp_") ? "ollie_mcp mcp 外部mcp" : ""} ${call.name} ${call.inputSummary} ${call.outputPreview} ${call.status}`.toLowerCase(),
-      });
     }
 
     if (turn.status === "failed" && turn.errorMessage) {
@@ -706,12 +824,12 @@ export function filterTrajectoryRows(
   rows: readonly TrajectoryRow[],
   query: string,
   onlyErrors: boolean
-): { matchedIds: Set<string>; filteredRows: TrajectoryRow[]; isFiltered: boolean } {
+): { matchedIds: ReadonlySet<string>; filteredRows: TrajectoryRow[]; isFiltered: boolean } {
   const normalized = query.trim().toLowerCase();
   const isFiltered = onlyErrors || normalized.length > 0;
   if (!isFiltered) {
     return {
-      matchedIds: new Set(rows.map((r) => r.rowId)),
+      matchedIds: EMPTY_MATCHED_IDS,
       filteredRows: rows as TrajectoryRow[],
       isFiltered: false,
     };

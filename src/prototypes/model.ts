@@ -16,10 +16,25 @@ export function isPrototypeWriteTool(name: string): boolean {
   return /(?:^|__|\/|:|\.)(?:ollie_tool_)?(?:publish_prototype|patch_prototype)$/.test(name);
 }
 
+const toolCallsProtoKeyCache = new WeakMap<TurnRecord["toolCalls"], string>();
+
+function prototypeToolCallsKey(toolCalls: TurnRecord["toolCalls"]): string {
+  const cached = toolCallsProtoKeyCache.get(toolCalls);
+  if (cached !== undefined) return cached;
+  let out = "";
+  for (let i = 0; i < toolCalls.length; i++) {
+    const call = toolCalls[i]!;
+    if (!isPrototypeWriteTool(call.name)) continue;
+    out = out ? `${out},${call.callId}:${call.status}` : `${call.callId}:${call.status}`;
+  }
+  toolCallsProtoKeyCache.set(toolCalls, out);
+  return out;
+}
+
 export function prototypeRefreshKey(turns: readonly TurnRecord[]): string {
-  return turns.map(turn => `${turn.turnId}:${turn.status}:` + turn.toolCalls
-    .filter(call => isPrototypeWriteTool(call.name))
-    .map(call => `${call.callId}:${call.status}`).join(",")).join("|");
+  return turns
+    .map((turn) => `${turn.turnId}:${turn.status}:${prototypeToolCallsKey(turn.toolCalls)}`)
+    .join("|");
 }
 
 /** Each historical turn keeps its own latest snapshot, never a future version. */

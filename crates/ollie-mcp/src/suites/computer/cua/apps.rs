@@ -31,7 +31,7 @@ impl McpTool for OpenApp {
                 .provider
                 .acquire_interactive(TOOL_COMPUTER_OPEN_APP)
                 .await?;
-            let prev_pid = self.manager.backend().frontmost_pid();
+            let prev_pid = read_frontmost_pid(&self.manager).await;
             let raw_name = args["app"].as_str().unwrap_or("").trim().to_string();
             let app = requested(&args, &self.manager, &ctx.scope)?;
             let mut target = find(&self.manager, &ctx.scope, &app, None).await?;
@@ -40,16 +40,31 @@ impl McpTool for OpenApp {
                 if matches!(ctx.scope, ComputerScope::LockedWindow { .. }) {
                     return Err("No visible window in locked scope.".into());
                 }
-                let launch_arg = if app.contains('.') {
-                    app.clone()
-                } else {
-                    raw_name
-                };
-                let m = self.manager.clone();
-                tokio::task::spawn_blocking(move || m.backend().launch_app(&launch_arg))
-                    .await
-                    .map_err(|_| STALE.to_string())?
-                    .map_err(|e| e.to_string())?;
+                let guard = SafetyGuard::from_config(&self.manager.config());
+                let candidates = native_launch_candidates(&raw_name);
+                let mut last_err = None;
+                for candidate in candidates {
+                    if guard.classify_app(0, &candidate, &candidate, "").is_some() {
+                        return Err("Application denied by scope or safety settings.".into());
+                    }
+                    let m = self.manager.clone();
+                    let arg = candidate.clone();
+                    match tokio::task::spawn_blocking(move || m.backend().launch_app(&arg))
+                        .await
+                        .map_err(|_| STALE.to_string())?
+                    {
+                        Ok(()) => {
+                            last_err = None;
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = Some(e.to_string());
+                        }
+                    }
+                }
+                if let Some(err) = last_err {
+                    return Err(err);
+                }
                 launched = true;
                 for _ in 0..16 {
                     target = find(&self.manager, &ctx.scope, &app, None).await?;
@@ -73,7 +88,8 @@ impl McpTool for OpenApp {
             if win.pid != target.pid || !win.is_focused {
                 return Err("focus_not_confirmed".to_string());
             }
-            maybe_record_focus_preempted(&*lease, prev_pid, Some(win.pid), false, &self.manager);
+            maybe_record_focus_preempted(&*lease, prev_pid, Some(win.pid), false, &self.manager)
+                .await;
             lease.update_target(Some(&win.app_name), Some(&win.title));
             let displays = {
                 let m = self.manager.clone();
@@ -109,8 +125,28 @@ impl McpTool for OpenApp {
 fn identity(name: &str) -> String {
     let name = normalize_app_identifier(name);
     match name.as_str() {
-        "飞书" | "feishu" | "lark" | "com.electron.lark" => "com.electron.lark".into(),
+        "飞书" | "feishu" | "lark" | "com.electron.lark" | "com.bytedance.lark" => {
+            "lark_suite".into()
+        }
         _ => name,
+    }
+}
+
+/// Ordered launch arguments for Native mode `open_app`.
+///
+/// Prefers the caller's exact application name (e.g. `"Lark"` so international Lark
+/// `com.bytedance.lark` is not hijacked to China Feishu `com.electron.lark`), falling
+/// back to known bundle IDs only if the display name fails to launch.
+pub(super) fn native_launch_candidates(raw_name: &str) -> Vec<String> {
+    let trimmed = raw_name.trim();
+    match normalize_app_identifier(trimmed).as_str() {
+        "lark" => vec![
+            trimmed.to_string(),
+            "com.bytedance.lark".to_string(),
+            "com.electron.lark".to_string(),
+        ],
+        "飞书" | "feishu" => vec![trimmed.to_string(), "com.electron.lark".to_string()],
+        _ => vec![trimmed.to_string()],
     }
 }
 
@@ -179,6 +215,7 @@ impl Call<'_> {
     pub(super) async fn open(&self, state: &mut State, args: &Value) -> Result<Value> {
         let m = &self.tool.manager;
         let scope = &self.ctx.scope;
+        let raw_name = args["app"].as_str().unwrap_or("").trim();
         let app = requested(args, m, scope)?;
         let mut target = find(m, scope, &app, None).await?;
         let launched = target.is_none();
@@ -187,7 +224,7 @@ impl Call<'_> {
                 return Err(STALE.into());
             }
             let apps = state.client.call("list_apps", json!({})).await?;
-            let mut matches = apps["apps"]
+            let all_matches: Vec<&Value> = apps["apps"]
                 .as_array()
                 .ok_or("No application inventory.")?
                 .iter()
@@ -195,7 +232,38 @@ impl Call<'_> {
                     ["name", "bundle_id"]
                         .iter()
                         .any(|key| a[*key].as_str().is_some_and(|s| identity(s) == app))
-                });
+                })
+                .collect();
+            let raw_norm = normalize_app_identifier(raw_name);
+            let preferred: Vec<&Value> = if all_matches.len() > 1 {
+                all_matches
+                    .iter()
+                    .copied()
+                    .filter(|a| {
+                        let n = a["name"]
+                            .as_str()
+                            .map(normalize_app_identifier)
+                            .unwrap_or_default();
+                        let b = a["bundle_id"]
+                            .as_str()
+                            .map(normalize_app_identifier)
+                            .unwrap_or_default();
+                        n == raw_norm
+                            || b == raw_norm
+                            || (raw_norm == "lark" && b == "com.bytedance.lark")
+                            || (matches!(raw_norm.as_str(), "飞书" | "feishu")
+                                && b == "com.electron.lark")
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let candidates = if !preferred.is_empty() {
+                preferred
+            } else {
+                all_matches
+            };
+            let mut matches = candidates.into_iter();
             let selected = matches
                 .next()
                 .ok_or("No exact installed app. Check its name.")?;

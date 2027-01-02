@@ -31,7 +31,7 @@ export interface PairingScreenProps {
   onStartQrScan: () => void;
   onSubmitQrUri: (uri: string) => void;
   onDiscoverLan: () => void;
-  onPairPin: (endpoint: string, hostPubkeyB64: string, pin: string) => void;
+  onPairPin: (endpoints: string[], hostPubkeyB64: string, pin: string) => void;
   onCancelPending: () => void;
 }
 
@@ -54,6 +54,7 @@ export const PairingScreen: React.FC<PairingScreenProps> = ({
   onCancelPending,
 }) => {
   const [selectedHostKey, setSelectedHostKey] = useState<string>("");
+  const [selectedEndpoint, setSelectedEndpoint] = useState<string>("");
   const [pin, setPin] = useState("");
   const [uriInput, setUriInput] = useState("");
   const [showUriPaste, setShowUriPaste] = useState(false);
@@ -66,6 +67,17 @@ export const PairingScreen: React.FC<PairingScreenProps> = ({
 
   const selectedHost =
     discoveredHosts.find((h) => h.hostPubkeyB64 === selectedHostKey) ?? discoveredHosts[0] ?? null;
+
+  useEffect(() => {
+    const eps = selectedHost?.endpoints ?? [];
+    if (eps.length === 0) {
+      if (selectedEndpoint !== "") setSelectedEndpoint("");
+      return;
+    }
+    if (!eps.includes(selectedEndpoint)) {
+      setSelectedEndpoint(eps[0]!);
+    }
+  }, [selectedHost?.hostPubkeyB64, selectedHost?.endpoints, selectedEndpoint]);
 
   const isWaitingApproval = conn.phase === "pairing_pending" && Boolean(conn.sasCode);
   const isConnecting =
@@ -279,33 +291,58 @@ export const PairingScreen: React.FC<PairingScreenProps> = ({
               })}
 
               {selectedHost && (
-                <form
-                  style={{ display: "flex", gap: 8, marginTop: 2 }}
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const ep = selectedHost.endpoints[0];
-                    if (ep && pin.trim().length === 6) {
-                      onPairPin(ep, selectedHost.hostPubkeyB64, pin.trim());
-                    }
-                  }}
-                >
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={6}
-                    className="om-input om-mono"
-                    placeholder="输入 6 位动态配对码"
-                    value={pin}
-                    onChange={(e) => setPin(e.target.value.replace(/\D+/g, "").slice(0, 6))}
-                  />
-                  <button
-                    type="submit"
-                    className="om-btn primary"
-                    disabled={busy || pin.length !== 6 || !selectedHost.endpoints[0]}
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 2 }}>
+                  {selectedHost.endpoints.length > 1 && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {selectedHost.endpoints.map((ep) => {
+                        const activeEp = (selectedEndpoint || selectedHost.endpoints[0]) === ep;
+                        return (
+                          <button
+                            key={ep}
+                            type="button"
+                            className={`om-chip om-mono${activeEp ? " active" : ""}`}
+                            onClick={() => setSelectedEndpoint(ep)}
+                          >
+                            {ep}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <form
+                    style={{ display: "flex", gap: 8 }}
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const preferred = selectedEndpoint || selectedHost.endpoints[0];
+                      const orderedEndpoints = preferred
+                        ? [
+                            preferred,
+                            ...selectedHost.endpoints.filter((ep) => ep !== preferred),
+                          ]
+                        : selectedHost.endpoints;
+                      if (orderedEndpoints.length > 0 && pin.trim().length === 6) {
+                        onPairPin(orderedEndpoints, selectedHost.hostPubkeyB64, pin.trim());
+                      }
+                    }}
                   >
-                    配对
-                  </button>
-                </form>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      className="om-input om-mono"
+                      placeholder="输入 6 位动态配对码"
+                      value={pin}
+                      onChange={(e) => setPin(e.target.value.replace(/\D+/g, "").slice(0, 6))}
+                    />
+                    <button
+                      type="submit"
+                      className="om-btn primary"
+                      disabled={busy || pin.length !== 6 || selectedHost.endpoints.length === 0}
+                    >
+                      配对
+                    </button>
+                  </form>
+                </div>
               )}
             </div>
           )}

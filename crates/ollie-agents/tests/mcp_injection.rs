@@ -5,8 +5,9 @@ use ollie_agents::manifest::builtin_manifest;
 use ollie_agents::protocol::acp::build_acp_mcp_servers_json;
 use ollie_agents::protocol::claude::{
     build_claude_mcp_config_json, build_claude_process_signature, build_claude_spawn_args,
+    write_claude_mcp_config_file,
 };
-use ollie_agents::protocol::codex::build_codex_spawn_args;
+use ollie_agents::protocol::codex::{build_codex_spawn_args, build_codex_spawn_config};
 use ollie_agents::{
     compute_mcp_signature, AgentRuntime, AgentTurnRequest, CancelQuestionGate, ContextBlock,
     FailClosedPermissionGate, ResolvedMcpServer, TurnOutcomeStatus,
@@ -90,12 +91,27 @@ fn codex_spawn_args_toml_quoting_sanitization_and_empty_args() {
             "ollie.browser/v1",
             r#"C:\Program Files\Ollie\ollie.exe"#,
             &["mcp-stdio", "--label", "say \"hi\""],
-            &[("OLLIE_HOME", r#"C:\Users\Dev\.ollie"#), ("bad.key", "val\n2")],
+            &[
+                ("OLLIE_HOME", r#"C:\Users\Dev\.ollie"#),
+                ("SECRET_TOKEN", "super-secret-value-123"),
+                ("bad.key", "val\n2"),
+            ],
         ),
         sample_server("ollie.browser/v1", "/usr/bin/dup", &[], &[]),
+        ResolvedMcpServer {
+            id: "remote_http".to_string(),
+            command: String::new(),
+            url: Some("https://mcp.example.com/rpc".to_string()),
+            args: Vec::new(),
+            env: BTreeMap::from([(
+                "Authorization".to_string(),
+                "Bearer http-secret-xyz".to_string(),
+            )]),
+        },
     ];
 
-    let args = build_codex_spawn_args(&codex.command, &servers);
+    let spawn_cfg = build_codex_spawn_config(&codex.command, &BTreeMap::new(), &servers);
+    let args = &spawn_cfg.args;
     assert_eq!(args[0], "app-server");
 
     // Extract all `-c <expr>` pairs
@@ -115,13 +131,49 @@ fn codex_spawn_args_toml_quoting_sanitization_and_empty_args() {
         configs.contains(&r#"mcp_servers.ollie_browser_v1.args=["mcp-stdio","--label","say \"hi\""]"#.to_string()),
         "{configs:?}"
     );
+    // Portable, non-colliding stdio env keys MUST use env_vars + child process env (off argv!)
     assert!(
-        configs.contains(&r#"mcp_servers.ollie_browser_v1.env.OLLIE_HOME="C:\\Users\\Dev\\.ollie""#.to_string()),
+        configs.contains(&r#"mcp_servers.ollie_browser_v1.env_vars=["OLLIE_HOME","SECRET_TOKEN"]"#.to_string()),
         "{configs:?}"
     );
+    assert_eq!(
+        spawn_cfg.extra_env.get("OLLIE_HOME").map(String::as_str),
+        Some(r#"C:\Users\Dev\.ollie"#)
+    );
+    assert_eq!(
+        spawn_cfg.extra_env.get("SECRET_TOKEN").map(String::as_str),
+        Some("super-secret-value-123")
+    );
+    assert!(
+        !args.iter().any(|a| a.contains("super-secret-value-123")),
+        "stdio secret value must NOT appear in argv: {args:?}"
+    );
+    // Non-identifier env key falls back cleanly to inline env override
     assert!(
         configs.contains(&r#"mcp_servers.ollie_browser_v1.env."bad.key"="val\n2""#.to_string()),
         "{configs:?}"
+    );
+    // HTTP server MUST use env_http_headers referencing an injected env var (off argv!)
+    assert!(
+        configs.contains(&r#"mcp_servers.remote_http.url="https://mcp.example.com/rpc""#.to_string()),
+        "{configs:?}"
+    );
+    let hdr_cfg = configs
+        .iter()
+        .find(|c| c.starts_with("mcp_servers.remote_http.env_http_headers.Authorization="))
+        .expect("env_http_headers entry present");
+    let env_var_name = hdr_cfg
+        .split_once('=')
+        .unwrap()
+        .1
+        .trim_matches('"');
+    assert_eq!(
+        spawn_cfg.extra_env.get(env_var_name).map(String::as_str),
+        Some("Bearer http-secret-xyz")
+    );
+    assert!(
+        !args.iter().any(|a| a.contains("http-secret-xyz")),
+        "HTTP secret value must NOT appear in argv: {args:?}"
     );
     // Second colliding ID gets disambiguated and omits empty args
     assert!(
@@ -134,6 +186,20 @@ fn codex_spawn_args_toml_quoting_sanitization_and_empty_args() {
             .any(|c| c.starts_with("mcp_servers.ollie_browser_v1_2.args=")),
         "empty args must not emit an args override: {configs:?}"
     );
+
+    // Colliding env keys across two distinct stdio servers fall back to inline env so neither breaks
+    let colliding = vec![
+        sample_server("srv_a", "/bin/a", &[], &[("SHARED_KEY", "val-a")]),
+        sample_server("srv_b", "/bin/b", &[], &[("SHARED_KEY", "val-b")]),
+    ];
+    let col_cfg = build_codex_spawn_config(&codex.command, &BTreeMap::new(), &colliding);
+    assert!(col_cfg
+        .args
+        .contains(&r#"mcp_servers.srv_a.env.SHARED_KEY="val-a""#.to_string()));
+    assert!(col_cfg
+        .args
+        .contains(&r#"mcp_servers.srv_b.env.SHARED_KEY="val-b""#.to_string()));
+    assert!(!col_cfg.extra_env.contains_key("SHARED_KEY"));
 }
 
 #[test]
@@ -142,23 +208,41 @@ fn claude_spawn_args_mcp_config_signature_and_peer_review_exclusion() {
     let mut req = AgentTurnRequest::new("th-1", "t1", "claude", "/tmp", "Inspect page");
 
     // Without MCP servers -> no --mcp-config
-    let args_empty = build_claude_spawn_args(&claude.command, None, &req, true);
+    let args_empty = build_claude_spawn_args(&claude.command, None, &req, true, None);
     assert!(!args_empty.contains(&"--mcp-config".to_string()));
     let sig_empty = build_claude_process_signature(&req, "envhash1");
 
-    // With MCP servers -> --mcp-config JSON present and signature changes
+    // With MCP servers -> --mcp-config points to a 0600 temp file (NOT inline JSON with secrets)
     req.mcp_servers = vec![sample_server(
         "ollie_browser",
         "/opt/ollie/ollie",
         &["mcp-stdio", "--execution-mode", "supervised"],
-        &[("OLLIE_HOME", "/tmp/home")],
+        &[("OLLIE_HOME", "/tmp/home"), ("API_SECRET", "claude-secret-999")],
     )];
-    let args_with_mcp = build_claude_spawn_args(&claude.command, None, &req, true);
+    let cfg_file = write_claude_mcp_config_file(req.effective_mcp_servers())
+        .unwrap()
+        .expect("config file written");
+    let args_with_mcp =
+        build_claude_spawn_args(&claude.command, None, &req, true, Some(cfg_file.path()));
     let idx = args_with_mcp
         .iter()
         .position(|a| a == "--mcp-config")
         .expect("--mcp-config flag present");
-    let parsed: Value = serde_json::from_str(&args_with_mcp[idx + 1]).unwrap();
+    let arg_path = Path::new(&args_with_mcp[idx + 1]);
+    assert_eq!(arg_path, cfg_file.path());
+    assert!(
+        !args_with_mcp
+            .iter()
+            .any(|a| a.contains("claude-secret-999")),
+        "MCP secrets must NOT appear in Claude argv: {args_with_mcp:?}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(arg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "Claude MCP config file must be 0600");
+    }
+    let parsed: Value = serde_json::from_str(&std::fs::read_to_string(arg_path).unwrap()).unwrap();
     assert_eq!(
         parsed,
         json!({
@@ -166,11 +250,17 @@ fn claude_spawn_args_mcp_config_signature_and_peer_review_exclusion() {
                 "ollie_browser": {
                     "command": "/opt/ollie/ollie",
                     "args": ["mcp-stdio", "--execution-mode", "supervised"],
-                    "env": { "OLLIE_HOME": "/tmp/home" }
+                    "env": {
+                        "OLLIE_HOME": "/tmp/home",
+                        "API_SECRET": "claude-secret-999"
+                    }
                 }
             }
         })
     );
+    let saved_path = arg_path.to_path_buf();
+    drop(cfg_file);
+    assert!(!saved_path.exists(), "temp MCP config file must be deleted on drop");
     let sig_with_mcp = build_claude_process_signature(&req, "envhash1");
     assert_ne!(sig_empty, sig_with_mcp);
 
@@ -188,7 +278,9 @@ fn claude_spawn_args_mcp_config_signature_and_peer_review_exclusion() {
         content: "Review diff".to_string(),
     });
     assert!(review_req.effective_mcp_servers().is_empty());
-    let args_review = build_claude_spawn_args(&claude.command, None, &review_req, true);
+    let review_cfg = write_claude_mcp_config_file(review_req.effective_mcp_servers()).unwrap();
+    assert!(review_cfg.is_none());
+    let args_review = build_claude_spawn_args(&claude.command, None, &review_req, true, None);
     assert!(!args_review.contains(&"--mcp-config".to_string()));
     assert_eq!(
         build_claude_process_signature(&review_req, "envhash1"),
@@ -277,7 +369,11 @@ async fn integration_codex_injects_cli_mcp_args_rekeys_pool_and_excludes_peer_re
 import json, os, sys
 
 with open("spawn_log.jsonl", "a", encoding="utf-8") as f:
-    f.write(json.dumps({"pid": os.getpid(), "argv": sys.argv[1:]}) + "\n")
+    f.write(json.dumps({
+        "pid": os.getpid(),
+        "argv": sys.argv[1:],
+        "env_ollie_home": os.environ.get("OLLIE_HOME"),
+    }) + "\n")
 
 def send(**data):
     print(json.dumps(dict(jsonrpc="2.0", **data)), flush=True)
@@ -402,7 +498,12 @@ for raw in sys.stdin:
     let argv0: Vec<String> = serde_json::from_value(spawns[0]["argv"].clone()).unwrap();
     assert!(argv0.contains(&r#"mcp_servers.ollie_browser.command="/opt/ollie/ollie""#.to_string()));
     assert!(argv0.contains(&r#"mcp_servers.ollie_browser.args=["mcp-stdio"]"#.to_string()));
-    assert!(argv0.contains(&r#"mcp_servers.ollie_browser.env.OLLIE_HOME="/tmp/ollie""#.to_string()));
+    assert!(argv0.contains(&r#"mcp_servers.ollie_browser.env_vars=["OLLIE_HOME"]"#.to_string()));
+    assert!(
+        !argv0.iter().any(|a| a.contains("/tmp/ollie")),
+        "MCP env secret value must NOT appear in Codex argv: {argv0:?}"
+    );
+    assert_eq!(spawns[0]["env_ollie_home"].as_str(), Some("/tmp/ollie"));
 
     let argv1: Vec<String> = serde_json::from_value(spawns[1]["argv"].clone()).unwrap();
     assert!(argv1.contains(&r#"mcp_servers.extra.command="/bin/extra""#.to_string()));
@@ -594,10 +695,26 @@ async fn integration_claude_injects_mcp_config_and_refreshes_warm_process_on_cha
     std::fs::write(
         &script,
         r#"
-import json, os, sys
+import json, os, stat, sys
+
+cfg_path = None
+cfg_content = None
+cfg_mode = None
+for i, arg in enumerate(sys.argv[1:]):
+    if arg == "--mcp-config" and i + 1 < len(sys.argv[1:]):
+        cfg_path = sys.argv[1:][i + 1]
+        with open(cfg_path, "r", encoding="utf-8") as cf:
+            cfg_content = json.load(cf)
+        cfg_mode = stat.S_IMODE(os.stat(cfg_path).st_mode)
 
 with open("claude_spawns.jsonl", "a", encoding="utf-8") as f:
-    f.write(json.dumps({"pid": os.getpid(), "argv": sys.argv[1:]}) + "\n")
+    f.write(json.dumps({
+        "pid": os.getpid(),
+        "argv": sys.argv[1:],
+        "cfg_path": cfg_path,
+        "cfg_content": cfg_content,
+        "cfg_mode": cfg_mode,
+    }) + "\n")
 
 for raw in sys.stdin:
     raw = raw.strip()
@@ -635,7 +752,7 @@ for raw in sys.stdin:
         "ollie_browser",
         "/opt/ollie/ollie",
         &["mcp-stdio"],
-        &[("OLLIE_HOME", "/tmp/ollie")],
+        &[("OLLIE_HOME", "/tmp/ollie"), ("API_KEY", "secret-claude-token-42")],
     )];
     let out1 = tokio::time::timeout(
         Duration::from_secs(8),
@@ -698,20 +815,43 @@ for raw in sys.stdin:
         .collect();
     assert_eq!(spawns.len(), 2, "expected 2 spawns (reuse on turn 2, refresh on turn 3): {spawns:?}");
 
-    let extract_mcp = |spawn: &Value| -> Value {
+    let assert_spawn_mcp = |spawn: &Value| -> Value {
         let argv: Vec<String> = serde_json::from_value(spawn["argv"].clone()).unwrap();
         let idx = argv
             .iter()
             .position(|a| a == "--mcp-config")
             .expect("--mcp-config present");
-        serde_json::from_str(&argv[idx + 1]).unwrap()
+        let cfg_path = &argv[idx + 1];
+        assert!(
+            !cfg_path.trim_start().starts_with('{'),
+            "--mcp-config must pass a file path, not inline JSON: {cfg_path}"
+        );
+        assert!(
+            !argv.iter().any(|a| a.contains("secret-claude-token-42")),
+            "secrets must NOT appear in Claude argv: {argv:?}"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            spawn["cfg_mode"].as_u64(),
+            Some(0o600),
+            "temp --mcp-config file must have 0600 permissions"
+        );
+        assert!(
+            !Path::new(cfg_path).exists(),
+            "temp --mcp-config file must be cleaned up on shutdown: {cfg_path}"
+        );
+        spawn["cfg_content"].clone()
     };
 
-    let cfg0 = extract_mcp(&spawns[0]);
+    let cfg0 = assert_spawn_mcp(&spawns[0]);
     assert!(cfg0["mcpServers"]["ollie_browser"].is_object());
+    assert_eq!(
+        cfg0["mcpServers"]["ollie_browser"]["env"]["API_KEY"],
+        "secret-claude-token-42"
+    );
     assert!(cfg0["mcpServers"].get("ext_db").is_none());
 
-    let cfg1 = extract_mcp(&spawns[1]);
+    let cfg1 = assert_spawn_mcp(&spawns[1]);
     assert!(cfg1["mcpServers"]["ollie_browser"].is_object());
     assert!(cfg1["mcpServers"]["ext_db"].is_object());
 }

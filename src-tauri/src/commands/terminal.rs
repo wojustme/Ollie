@@ -486,6 +486,10 @@ pub async fn read_terminal(
     let tab = state.get(&project_id, thread_id.as_deref(), &id)?;
     let stream = &tab.stream;
     let changed = stream.changed.notified();
+    tokio::pin!(changed);
+    // Register with Notify BEFORE checking buffer state so concurrent PTY writes
+    // between unlock and await can never lose a wakeup.
+    changed.as_mut().enable();
     let wait = {
         let buf = stream.buffer.lock();
         buf.end == cursor && !(buf.eof && buf.exit.is_some())

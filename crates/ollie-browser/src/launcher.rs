@@ -4,21 +4,82 @@ use crate::cdp::CdpClient;
 use crate::discovery::{discover_browser, discover_custom_browser, resolve_custom_binary};
 use crate::error::{BrowserError, BrowserResult};
 use crate::ws::http_get_json;
+use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::fs;
-use std::net::TcpListener;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::net::{IpAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::process::Command;
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info, warn};
 use url::Url;
 use uuid::Uuid;
 
 const ENDPOINT_STATE_FILE: &str = "endpoint.json";
+const LAUNCH_LOCK_FILE: &str = ".launch.lock";
+const LAUNCH_LOCK_STALE_SECS: u64 = 30;
 const LAUNCH_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_POLL_TIMEOUT: Duration = Duration::from_secs(4);
+const BROWSER_DEVTOOLS_PATH: &str = "/devtools/browser";
+
+fn browser_dir_mutex(browser_dir: &Path) -> Arc<AsyncMutex<()>> {
+    static LOCKS: OnceLock<SyncMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| SyncMutex::new(HashMap::new()));
+    let mut guard = map.lock();
+    let key = browser_dir.to_path_buf();
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(AsyncMutex::new(()))))
+}
+
+struct LaunchLockFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for LaunchLockFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+async fn acquire_launch_lockfile(browser_dir: &Path) -> Option<LaunchLockFileGuard> {
+    if fs::create_dir_all(browser_dir).is_err() {
+        return None;
+    }
+    let lock_path = browser_dir.join(LAUNCH_LOCK_FILE);
+    let deadline = Instant::now() + LAUNCH_READY_TIMEOUT;
+    loop {
+        match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+            Ok(mut file) => {
+                use std::io::Write;
+                let _ = writeln!(file, "{}", std::process::id());
+                return Some(LaunchLockFileGuard { path: lock_path });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Recover from crashed process leaving a stale lockfile behind.
+                if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                    let stale = meta
+                        .modified()
+                        .ok()
+                        .and_then(|m| SystemTime::now().duration_since(m).ok())
+                        .is_some_and(|age| age > Duration::from_secs(LAUNCH_LOCK_STALE_SECS));
+                    if stale {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(_) => return None,
+        }
+    }
+}
 
 /// Configuration controlling how `ollie-browser` discovers, launches, or attaches to a browser.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,7 +213,132 @@ pub fn remove_endpoint_state(browser_dir: &Path) -> BrowserResult<()> {
     }
 }
 
-/// Resolve a user-configured CDP endpoint (`ws://...`, `http://...`, or `host:port`) to a live `ws://` URL.
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_valid_browser_devtools_path(path: &str) -> bool {
+    path == BROWSER_DEVTOOLS_PATH
+        || path
+            .strip_prefix("/devtools/browser/")
+            .is_some_and(|id| {
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+}
+
+fn loopback_hosts_compatible(expected_host: &str, advertised_host: &str) -> bool {
+    let a = expected_host.trim_start_matches('[').trim_end_matches(']');
+    let b = advertised_host.trim_start_matches('[').trim_end_matches(']');
+    if !is_loopback_host(a) || !is_loopback_host(b) {
+        return false;
+    }
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let is_v4_or_local = |h: &str| {
+        h.eq_ignore_ascii_case("localhost")
+            || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv4() && ip.is_loopback())
+    };
+    let is_v6_or_local = |h: &str| {
+        h.eq_ignore_ascii_case("localhost")
+            || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6() && ip.is_loopback())
+    };
+    (is_v4_or_local(a) && is_v4_or_local(b)) || (is_v6_or_local(a) && is_v6_or_local(b))
+}
+
+fn validate_loopback_ws_url(
+    raw_ws: &str,
+    expected_host_port: Option<(&str, u16)>,
+) -> BrowserResult<String> {
+    let parsed = Url::parse(raw_ws).map_err(|err| BrowserError::InvalidUrl {
+        url: raw_ws.to_string(),
+        reason: err.to_string(),
+    })?;
+    if parsed.scheme() != "ws" {
+        return Err(BrowserError::InvalidUrl {
+            url: raw_ws.to_string(),
+            reason: format!(
+                "Unsupported CDP WebSocket scheme '{}'; only loopback ws:// is allowed",
+                parsed.scheme()
+            ),
+        });
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(BrowserError::InvalidUrl {
+            url: raw_ws.to_string(),
+            reason: "Credentials are not allowed in CDP WebSocket URLs".into(),
+        });
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(BrowserError::InvalidUrl {
+            url: raw_ws.to_string(),
+            reason: "Query parameters and fragments are not allowed in CDP WebSocket URLs".into(),
+        });
+    }
+    let ws_host = parsed
+        .host_str()
+        .ok_or_else(|| BrowserError::InvalidUrl {
+            url: raw_ws.to_string(),
+            reason: "Missing host".into(),
+        })?
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if !is_loopback_host(ws_host) {
+        return Err(BrowserError::InvalidUrl {
+            url: raw_ws.to_string(),
+            reason: format!(
+                "CDP endpoint host '{ws_host}' must be a loopback address (127.0.0.1, ::1, or localhost)"
+            ),
+        });
+    }
+    if !is_valid_browser_devtools_path(parsed.path()) {
+        return Err(BrowserError::InvalidUrl {
+            url: raw_ws.to_string(),
+            reason: format!(
+                "CDP WebSocket path '{}' must target /devtools/browser",
+                parsed.path()
+            ),
+        });
+    }
+
+    if let Some((expected_host, expected_port)) = expected_host_port {
+        let ws_port = parsed.port_or_known_default().unwrap_or(80);
+        if ws_port != expected_port {
+            return Err(BrowserError::InvalidUrl {
+                url: raw_ws.to_string(),
+                reason: format!(
+                    "CDP webSocketDebuggerUrl port {ws_port} does not match probed port {expected_port}"
+                ),
+            });
+        }
+        if !loopback_hosts_compatible(expected_host, ws_host) {
+            return Err(BrowserError::InvalidUrl {
+                url: raw_ws.to_string(),
+                reason: format!(
+                    "CDP webSocketDebuggerUrl host '{ws_host}' does not match probed loopback host '{expected_host}'"
+                ),
+            });
+        }
+        let host_fmt = if expected_host.contains(':') {
+            format!("[{expected_host}]")
+        } else {
+            expected_host.to_string()
+        };
+        return Ok(format!("ws://{host_fmt}:{expected_port}{}", parsed.path()));
+    }
+
+    Ok(parsed.to_string())
+}
+
+/// Resolve a user-configured loopback CDP endpoint (`ws://...`, `http://...`, or `host:port`)
+/// to a validated loopback `ws://.../devtools/browser...` URL.
 pub async fn resolve_cdp_ws_url(endpoint: &str, timeout: Duration) -> BrowserResult<String> {
     let trimmed = endpoint.trim();
     if trimmed.is_empty() {
@@ -163,11 +349,7 @@ pub async fn resolve_cdp_ws_url(endpoint: &str, timeout: Duration) -> BrowserRes
     }
 
     if trimmed.starts_with("ws://") {
-        let parsed = Url::parse(trimmed).map_err(|err| BrowserError::InvalidUrl {
-            url: trimmed.to_string(),
-            reason: err.to_string(),
-        })?;
-        return Ok(parsed.to_string());
+        return validate_loopback_ws_url(trimmed, None);
     }
 
     if trimmed.starts_with("wss://") {
@@ -197,6 +379,12 @@ pub async fn resolve_cdp_ws_url(endpoint: &str, timeout: Duration) -> BrowserRes
             ),
         });
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(BrowserError::InvalidUrl {
+            url: trimmed.to_string(),
+            reason: "Credentials are not allowed in CDP HTTP endpoints".into(),
+        });
+    }
 
     let host = parsed
         .host_str()
@@ -206,6 +394,14 @@ pub async fn resolve_cdp_ws_url(endpoint: &str, timeout: Duration) -> BrowserRes
         })?
         .trim_start_matches('[')
         .trim_end_matches(']');
+    if !is_loopback_host(host) {
+        return Err(BrowserError::InvalidUrl {
+            url: trimmed.to_string(),
+            reason: format!(
+                "CDP endpoint host '{host}' must be a loopback address (127.0.0.1, ::1, or localhost)"
+            ),
+        });
+    }
     let port = parsed.port().unwrap_or(9222);
 
     let json = http_get_json(host, port, "/json/version", timeout).await?;
@@ -219,7 +415,7 @@ pub async fn resolve_cdp_ws_url(endpoint: &str, timeout: Duration) -> BrowserRes
             ))
         })?;
 
-    Ok(ws_url.to_string())
+    validate_loopback_ws_url(ws_url, Some((host, port)))
 }
 
 /// Probe whether a persisted managed browser endpoint is still alive and serving the exact same browser session.
@@ -313,8 +509,16 @@ pub async fn probe_browser_status(config: &BrowserConfig) -> BrowserRuntimeStatu
 
 /// Close the currently managed browser via CDP `Browser.close` (if alive) and remove `endpoint.json`.
 ///
+/// If Chromium does not exit after `Browser.close` within the grace window, falls back to
+/// terminating `state.pid` before removing `endpoint.json`.
 /// Returns `Ok(true)` if an active managed browser was closed, or `Ok(false)` if none was running.
 pub async fn close_managed_browser(browser_dir: &Path) -> BrowserResult<bool> {
+    let dir_lock = browser_dir_mutex(browser_dir);
+    let _guard = dir_lock.lock().await;
+    close_managed_browser_unlocked(browser_dir).await
+}
+
+async fn close_managed_browser_unlocked(browser_dir: &Path) -> BrowserResult<bool> {
     let Some(state) = read_endpoint_state(browser_dir) else {
         return Ok(false);
     };
@@ -335,18 +539,82 @@ pub async fn close_managed_browser(browser_dir: &Path) -> BrowserResult<bool> {
 
     // Wait briefly for the Chromium process to release its debugging port & profile lock.
     let deadline = Instant::now() + SHUTDOWN_POLL_TIMEOUT;
+    let mut exited = false;
     while Instant::now() < deadline {
         if probe_endpoint_alive(&state, Duration::from_millis(250))
             .await
             .is_none()
         {
+            exited = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    if !exited {
+        if let Some(pid) = state.pid {
+            warn!(
+                pid,
+                port = state.port,
+                "Managed Chromium did not exit after Browser.close; terminating process"
+            );
+            terminate_managed_pid(&state, pid).await;
+        }
+    }
+
     remove_endpoint_state(browser_dir)?;
     Ok(true)
+}
+
+async fn terminate_managed_pid(state: &BrowserEndpointState, pid: u32) {
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let kill_bin = if Path::new("/bin/kill").exists() {
+            "/bin/kill"
+        } else {
+            "kill"
+        };
+        let _ = Command::new(kill_bin)
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+
+        let grace = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < grace {
+            if probe_endpoint_alive(state, Duration::from_millis(150))
+                .await
+                .is_none()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let _ = Command::new(kill_bin)
+            .args(["-KILL", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    #[cfg(windows)]
+    {
+        let _ = state;
+        let mut cmd = Command::new("taskkill");
+        cmd.creation_flags(crate::discovery::CREATE_NO_WINDOW)
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = cmd.status().await;
+    }
 }
 
 /// Close the managed browser ONLY if it is running in `headless == true` mode.
@@ -364,10 +632,17 @@ pub async fn shutdown_if_headless(browser_dir: &Path) -> BrowserResult<bool> {
 
 /// Return a live CDP WebSocket URL for `config`, reusing an existing compatible managed browser
 /// or launching a new managed browser instance as needed.
+///
+/// Serialized per `browser_dir` (in-process async mutex + best-effort cross-process lockfile)
+/// to prevent concurrent cold launch races.
 pub async fn ensure_browser_ws_url(config: &BrowserConfig) -> BrowserResult<String> {
     if let Some(external_ep) = config.external_endpoint() {
         return resolve_cdp_ws_url(external_ep, Duration::from_secs(5)).await;
     }
+
+    let dir_lock = browser_dir_mutex(&config.browser_dir);
+    let _in_proc_guard = dir_lock.lock().await;
+    let _file_guard = acquire_launch_lockfile(&config.browser_dir).await;
 
     if let Some(state) = read_endpoint_state(&config.browser_dir) {
         if let Some(ws_url) = probe_endpoint_alive(&state, Duration::from_millis(1000)).await {
@@ -384,7 +659,7 @@ pub async fn ensure_browser_ws_url(config: &BrowserConfig) -> BrowserResult<Stri
                 new_headless = config.headless,
                 "Managed browser headless mode changed; restarting browser cleanly"
             );
-            let _ = close_managed_browser(&config.browser_dir).await;
+            let _ = close_managed_browser_unlocked(&config.browser_dir).await;
         } else {
             let _ = remove_endpoint_state(&config.browser_dir);
         }
@@ -470,6 +745,7 @@ async fn launch_managed_browser(config: &BrowserConfig) -> BrowserResult<String>
         if Instant::now() >= deadline {
             warn!(port, "Timed out waiting for managed browser CDP endpoint");
             let _ = child.kill().await;
+            let _ = child.wait().await;
             return Err(BrowserError::Timeout {
                 context: format!(
                     "Waiting for managed browser CDP endpoint on 127.0.0.1:{port}"
@@ -488,7 +764,18 @@ async fn launch_managed_browser(config: &BrowserConfig) -> BrowserResult<String>
         headless: config.headless,
         binary_path: Some(binary_path.display().to_string()),
     };
-    write_endpoint_state_atomic(&config.browser_dir, &state)?;
+    if let Err(err) = write_endpoint_state_atomic(&config.browser_dir, &state) {
+        warn!(%err, port, "Failed to persist endpoint.json; terminating managed browser");
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(err);
+    }
+
+    // Reap the managed browser child process in the background when it exits so it
+    // never remains a Unix zombie while the parent process stays alive.
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
 
     Ok(ws_url)
 }
@@ -565,7 +852,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_cdp_ws_url_accepts_direct_ws_and_rejects_wss() {
+    async fn resolve_cdp_ws_url_enforces_loopback_and_devtools_browser_path() {
         let direct = resolve_cdp_ws_url(
             "ws://127.0.0.1:9222/devtools/browser/test-id",
             Duration::from_secs(1),
@@ -574,10 +861,66 @@ mod tests {
         .unwrap();
         assert_eq!(direct, "ws://127.0.0.1:9222/devtools/browser/test-id");
 
-        let err = resolve_cdp_ws_url("wss://example.com/devtools", Duration::from_secs(1))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, BrowserError::InvalidUrl { .. }));
+        let ipv6_direct = resolve_cdp_ws_url(
+            "ws://[::1]:9222/devtools/browser",
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ipv6_direct, "ws://[::1]:9222/devtools/browser");
+
+        for bad in [
+            "wss://example.com/devtools",
+            "ws://example.com:9222/devtools/browser/abc",
+            "ws://192.168.1.5:9222/devtools/browser/abc",
+            "ws://127.0.0.1:9222@evil.test/devtools/browser/abc",
+            "ws://127.0.0.1:9222/devtools/page/abc",
+            "ws://127.0.0.1:9222/devtools/browser/abc?foo=bar",
+            "http://example.com:9222",
+            "http://169.254.169.254:80",
+        ] {
+            let err = resolve_cdp_ws_url(bad, Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, BrowserError::InvalidUrl { .. }),
+                "expected InvalidUrl for {bad:?}, got {err:?}"
+            );
+        }
+
+        // HTTP discovery must reject mismatched port or non-browser redirect in webSocketDebuggerUrl
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for body in [
+                format!(r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{}/devtools/browser/ok"}}"#, port),
+                format!(r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{}/devtools/browser/bad-port"}}"#, port.wrapping_add(1)),
+                format!(r#"{{"webSocketDebuggerUrl":"ws://evil.test:{}/devtools/browser/bad-host"}}"#, port),
+                format!(r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{}/devtools/page/not-browser"}}"#, port),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let ep = format!("http://127.0.0.1:{port}");
+        let ok = resolve_cdp_ws_url(&ep, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(ok, format!("ws://127.0.0.1:{port}/devtools/browser/ok"));
+        for _ in 0..3 {
+            let err = resolve_cdp_ws_url(&ep, Duration::from_secs(2))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, BrowserError::InvalidUrl { .. }));
+        }
+        server.await.unwrap();
     }
 
     #[tokio::test]

@@ -161,8 +161,6 @@ export function createDrafts(ctx: Pick<StoreContext, "composerDrafts" | "current
           draftThread: draft,
           activeTab: "chat",
           conversationView: "chat",
-          liveTrajectoryByTurn: {},
-          trajectoryVersionByThread: {},
           diffDrawerOpen: false,
           diffSelectedFile: null,
           scrollToTurnSeq: null,

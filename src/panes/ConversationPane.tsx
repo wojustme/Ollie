@@ -49,7 +49,7 @@ import {
 } from "../i18n";
 import * as cmd from "../ipc/commands";
 import { extractScreenshotPath, getScreenshotFileName } from "../ipc/computer";
-import { getState, pushToast, storeActions, usePendingThreadUpdate, useStoreSelector, useThreadTurns } from "../ipc/store";
+import { getState, pushToast, storeActions, subscribeForgetThreads, usePendingThreadUpdate, useStoreSelector, useThreadTurns } from "../ipc/store";
 import { composerDrafts } from "../ipc/drafts";
 import { builtinModelName, composerProjectGrant, findBuiltinModel, isBuiltinAgent, isBuiltinContextFull, limitedChatgptVersion } from "../ipc/builtin";
 import { hasInterruptedSteps } from "../ipc/ollieUsage";
@@ -70,6 +70,7 @@ import {
 } from "../utils/toolSummary";
 import type {
   AgentDoctorItem,
+  AgentExecutionMode,
   AgentModelDescriptor,
   AgentOverrideConfig,
   CustomAgentConfig,
@@ -100,9 +101,14 @@ import { PrototypeCanvas } from "../prototypes/PrototypeCanvas";
 import { usePrototypes } from "../prototypes/usePrototypes";
 import {
   consumePendingPrototypeCanvasOpen,
+  forgetPrototypeCanvasStatus,
   publishPrototypeCanvasStatus,
   subscribePrototypeCanvasToggle,
 } from "../prototypes/canvasBridge";
+
+subscribeForgetThreads((ids) => {
+  for (const id of ids) forgetPrototypeCanvasStatus(id);
+});
 
 const TrajectoryView = lazy(() => import("./trajectory/TrajectoryView"));
 
@@ -1677,6 +1683,13 @@ export const ConversationPane: React.FC = () => {
     storeActions.toggleDiffDrawer(false);
     prototypes.open(item);
   }, [prototypes.open]);
+  const handleSwitchMode = useCallback((nextMode: AgentExecutionMode) => {
+    if (!activeThreadId) return;
+    void storeActions.updateThread({
+      threadId: activeThreadId,
+      executionMode: clampExecutionMode(nextMode, project?.maxExecutionMode),
+    });
+  }, [activeThreadId, project?.maxExecutionMode]);
   const threadActiveModelId = thread?.activeModelId?.trim() || null;
   const online = useSshOnline(project?.ssh);
   const allowDiff = !isDirectChat && online;
@@ -1691,6 +1704,62 @@ export const ConversationPane: React.FC = () => {
       ) : undefined,
     [threadApprovals, threadQuestions, pendingHighlightSignal]
   );
+  const turnsRef = useRef(turns);
+  turnsRef.current = turns;
+  const runningTurnId = runningTurn?.turnId ?? null;
+  const lastTurnId = lastTurn?.turnId ?? null;
+  const turnsStructureKey = `${turns.length}:${turns[0]?.turnId ?? ""}:${lastTurnId ?? ""}:${lastTurn?.status ?? ""}`;
+  const renderTurn = useCallback((turn: TurnRecord) => {
+    const threadFallbackModelId =
+      !turn.modelId?.trim() &&
+      turn.reviewOfSeq == null &&
+      threadActiveAgentId === turn.agentId
+        ? threadActiveModelId
+        : null;
+    const reEditState =
+      reEditSeq == null
+        ? null
+        : turn.seq === reEditSeq
+          ? "editing"
+          : turn.seq > reEditSeq
+            ? "will-discard"
+            : null;
+    return (
+      <ErrorBoundary key={turn.turnId} scope={`turn #${turn.seq}`} resetKey={`${turn.turnId}:${turn.status}`} compact>
+        <TurnView
+          turn={turn}
+          prototypes={prototypes.items}
+          canEditPrototype={canEditPrototype}
+          openCanvas={openCanvas}
+          canvasOpen={canvasOpen}
+          canStop={turn.turnId === runningTurnId}
+          remote={!!project?.ssh}
+          busy={busy || !online}
+          hasQueue={hasQueue}
+          latest={turn.turnId === lastTurnId}
+          allowDiff={allowDiff}
+          {...historyActions(turn, turnsRef.current, project, worktreePath)}
+          reEditState={reEditState}
+          customAgents={customAgents}
+          doctorItems={doctorItems}
+          discoveredModels={discoveredModels}
+          agentOverrides={agentOverrides}
+          threadFallbackModelId={threadFallbackModelId}
+          onFork={handleFork}
+          onRevert={handleRevert}
+          onViewDiff={handleViewDiff}
+          onRetry={handleRetry}
+          onJumpToPending={handleJumpToPending}
+          onOpenFile={handleOpenFile}
+        />
+      </ErrorBoundary>
+    );
+  }, [
+    turnsStructureKey, prototypes.items, canEditPrototype, openCanvas, canvasOpen, runningTurnId, lastTurnId,
+    project, worktreePath, busy, online, hasQueue, allowDiff, reEditSeq, customAgents, doctorItems,
+    discoveredModels, agentOverrides, threadActiveAgentId, threadActiveModelId,
+    handleFork, handleRevert, handleViewDiff, handleRetry, handleJumpToPending, handleOpenFile,
+  ]);
   const history = useMemo(() => activeThreadId && turns.length ? (
     <TurnList
       key={activeThreadId}
@@ -1700,58 +1769,11 @@ export const ConversationPane: React.FC = () => {
       targetSeq={scrollToTurnSeq}
       onAtBottomChange={setAtBottom}
       scrollToBottomSignal={scrollBottomSignal}
-      renderTurn={(turn) => {
-        const threadFallbackModelId =
-          !turn.modelId?.trim() &&
-          turn.reviewOfSeq == null &&
-          threadActiveAgentId === turn.agentId
-            ? threadActiveModelId
-            : null;
-        const reEditState =
-          reEditSeq == null
-            ? null
-            : turn.seq === reEditSeq
-              ? "editing"
-              : turn.seq > reEditSeq
-                ? "will-discard"
-                : null;
-        return (
-          <ErrorBoundary key={turn.turnId} scope={`turn #${turn.seq}`} resetKey={`${turn.turnId}:${turn.status}`} compact>
-            <TurnView
-              turn={turn}
-              prototypes={prototypes.items}
-              canEditPrototype={canEditPrototype}
-              openCanvas={openCanvas}
-              canvasOpen={canvasOpen}
-              canStop={turn === runningTurn}
-              remote={!!project?.ssh}
-              busy={busy || !online}
-              hasQueue={hasQueue}
-              latest={turn === turns.at(-1)}
-              allowDiff={allowDiff}
-              {...historyActions(turn, turns, project, worktreePath)}
-              reEditState={reEditState}
-              customAgents={customAgents}
-              doctorItems={doctorItems}
-              discoveredModels={discoveredModels}
-              agentOverrides={agentOverrides}
-              threadFallbackModelId={threadFallbackModelId}
-              onFork={handleFork}
-              onRevert={handleRevert}
-              onViewDiff={handleViewDiff}
-              onRetry={handleRetry}
-              onJumpToPending={handleJumpToPending}
-              onOpenFile={handleOpenFile}
-            />
-          </ErrorBoundary>
-        );
-      }}
+      renderTurn={renderTurn}
       footer={historyFooter}
     />
   ) : null, [
-    activeThreadId, turns, prototypes.items, canEditPrototype, openCanvas, canvasOpen, runningTurn, scrollToTurnSeq, scrollBottomSignal, busy, hasQueue, online, allowDiff, project, worktreePath,
-    reEditSeq, customAgents, doctorItems, discoveredModels, agentOverrides, threadActiveAgentId, threadActiveModelId,
-    handleFork, handleRevert, handleViewDiff, handleRetry, handleJumpToPending, handleOpenFile, historyFooter,
+    activeThreadId, turns, scrollToTurnSeq, scrollBottomSignal, renderTurn, historyFooter,
   ]);
 
   if (!thread && draftThread && virtualDraftThread) {
@@ -2032,12 +2054,7 @@ export const ConversationPane: React.FC = () => {
       canImplement={canImplementPrototype}
       isBuiltin={effectiveIsBuiltin || prototypeMcpAvailable}
       executionMode={effectiveExecutionMode}
-      onSwitchMode={(nextMode) => {
-        void storeActions.updateThread({
-          threadId: thread.threadId,
-          executionMode: clampExecutionMode(nextMode, project?.maxExecutionMode),
-        });
-      }}
+      onSwitchMode={handleSwitchMode}
     />}
     </div>
   );

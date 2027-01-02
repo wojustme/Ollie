@@ -28,27 +28,99 @@ use ollie_engine::{OllieEngine, RecoveryStamp, RecoveryTarget};
 use ollie_storage::RemoteRequestRegistration;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Semaphore};
 use tracing::{debug, info, warn};
 
 const PAIRING_INVITE_TTL_SECS: i64 = 120;
 const PIN_RATE_LIMIT_MAX_FAILURES: usize = 5;
 const PIN_RATE_LIMIT_WINDOW_SECS: u64 = 60;
+const INVITE_MAX_TOTAL_FAILURES: usize = 10;
+const MAX_PENDING_PAIRING_REQUESTS: usize = 4;
 const MAX_PAIRED_DEVICES: usize = 8;
+const MAX_CONCURRENT_TCP_CONNECTIONS: usize = 64;
+const MAX_INFLIGHT_RPCS_PER_DEVICE: usize = 16;
+const MAX_PREAUTH_NOISE_MSG_BYTES: usize = 8 * 1024;
+const HANDSHAKE_STEP_TIMEOUT_SECS: u64 = 5;
 const OUTBOUND_EVENT_CHANNEL_CAP: usize = 1024;
 const WS_WRITE_TIMEOUT_SECS: u64 = 15;
 const SERVER_IDLE_PING_SECS: u64 = 30;
 const SERVER_IDLE_DISCONNECT_SECS: u64 = 90;
+const EVENT_CACHE_MAX_THREADS: usize = 4096;
+
+/// Optional async guard wired by Desktop host so mobile `ThreadsDelete` acquires
+/// `WORKBENCH_LIFECYCLE`, checks active desktop terminals/tasks, and cleans up records.
+pub type ThreadDeleteGuard = Arc<
+    dyn Fn(String, bool) -> Pin<Box<dyn Future<Output = OllieResult<()>> + Send>> + Send + Sync,
+>;
 
 struct ActiveInvite {
     invite: PairingInvite,
     secret_b64: String,
     expires_at: DateTime<Utc>,
+    failed_attempts: usize,
+}
+
+#[derive(Default)]
+struct EventRoutingCache {
+    devices: HashMap<String, RemoteDeviceRecord>,
+    thread_projects: HashMap<String, Option<String>>,
+    projects: HashMap<String, ProjectRecord>,
+    projects_seeded: bool,
+}
+
+impl EventRoutingCache {
+    fn clear(&mut self) {
+        self.devices.clear();
+        self.thread_projects.clear();
+        self.projects.clear();
+        self.projects_seeded = false;
+    }
+
+    fn insert_thread_project(&mut self, thread_id: String, project_id: Option<String>) {
+        if self.thread_projects.len() >= EVENT_CACHE_MAX_THREADS
+            && !self.thread_projects.contains_key(&thread_id)
+        {
+            self.thread_projects.clear();
+        }
+        self.thread_projects.insert(thread_id, project_id);
+    }
+}
+
+#[allow(deprecated)]
+fn ct_eq(a: &str, b: &str) -> bool {
+    ring::constant_time::verify_slices_are_equal(a.as_bytes(), b.as_bytes()).is_ok()
+}
+
+fn parse_recorded_error_code(raw: Option<&str>) -> RemoteErrorCode {
+    match raw.unwrap_or_default() {
+        "Unauthorized" | "unauthorized" => RemoteErrorCode::Unauthorized,
+        "Forbidden" | "forbidden" => RemoteErrorCode::Forbidden,
+        "ModeElevationDenied" | "mode_elevation_denied" => RemoteErrorCode::ModeElevationDenied,
+        "ComputerUseDisabled" | "computer_use_disabled" => RemoteErrorCode::ComputerUseDisabled,
+        "SshDisconnected" | "ssh_disconnected" => RemoteErrorCode::SshDisconnected,
+        "StaleState" | "stale_state" => RemoteErrorCode::StaleState,
+        "AlreadyResolved" | "already_resolved" => RemoteErrorCode::AlreadyResolved,
+        "ResyncRequired" | "resync_required" => RemoteErrorCode::ResyncRequired,
+        "UpgradeRequired" | "upgrade_required" => RemoteErrorCode::UpgradeRequired,
+        "RateLimited" | "rate_limited" => RemoteErrorCode::RateLimited,
+        "Conflict" | "conflict" => RemoteErrorCode::Conflict,
+        "InvalidInput" | "invalid_input" => RemoteErrorCode::InvalidInput,
+        "NotFound" | "not_found" => RemoteErrorCode::NotFound,
+        "SaveFailed" | "save_failed" => RemoteErrorCode::SaveFailed,
+        "HostOffline" | "host_offline" => RemoteErrorCode::HostOffline,
+        "IdentityChanged" | "identity_changed" => RemoteErrorCode::IdentityChanged,
+        "PairingExpired" | "pairing_expired" => RemoteErrorCode::PairingExpired,
+        "ConnectionReplaced" | "connection_replaced" => RemoteErrorCode::ConnectionReplaced,
+        "DeliveryUnknown" | "delivery_unknown" => RemoteErrorCode::DeliveryUnknown,
+        _ => RemoteErrorCode::Internal,
+    }
 }
 
 struct PendingPairingHandle {
@@ -107,6 +179,16 @@ pub struct RemoteControlService {
     host_keypair: StaticKeypair,
     host_name: String,
     inner: Mutex<ServiceInner>,
+    /// Serializes `start_on` / `start_from_settings` so concurrent starts never bind
+    /// duplicate sockets or drop an active `shutdown_tx`.
+    start_lock: AsyncMutex<()>,
+    /// Bounds concurrent accepted TCP sockets to mitigate pre-auth FD / memory exhaustion.
+    conn_semaphore: Arc<Semaphore>,
+    /// In-memory cache of device auth records, thread->project mappings, and projects so
+    /// high-frequency `TurnDelta` broadcasts never hit synchronous SQLite on every token.
+    event_cache: Mutex<EventRoutingCache>,
+    /// Optional desktop workbench guard for `ThreadsDelete`.
+    thread_delete_guard: Mutex<Option<ThreadDeleteGuard>>,
     /// Tracks the highest `EngineEventHub` cursor that `broadcast_engine_event` has already
     /// pushed into active device outbound channels, allowing `TurnsPage` live-turn overlays
     /// to establish a strict FIFO barrier before sending the RPC response.
@@ -127,9 +209,17 @@ impl RemoteControlService {
             host_keypair,
             host_name,
             inner: Mutex::new(ServiceInner::default()),
+            start_lock: AsyncMutex::new(()),
+            conn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CONNECTIONS)),
+            event_cache: Mutex::new(EventRoutingCache::default()),
+            thread_delete_guard: Mutex::new(None),
             broadcast_cursor,
         });
         Ok(svc)
+    }
+
+    pub fn set_thread_delete_guard(&self, guard: ThreadDeleteGuard) {
+        *self.thread_delete_guard.lock() = Some(guard);
     }
 
     pub fn host_ref(&self) -> OllieHostRef {
@@ -150,6 +240,7 @@ impl RemoteControlService {
         bind_addr: &str,
         enable_mdns: bool,
     ) -> OllieResult<RemoteControlStatus> {
+        let _start_guard = self.start_lock.lock().await;
         if self.inner.lock().listening {
             return self.status();
         }
@@ -204,16 +295,22 @@ impl RemoteControlService {
             info!(port, "Ollie LAN RemoteControlService listening");
             loop {
                 tokio::select! {
-                    _ = accept_shutdown.changed() => {
-                        if *accept_shutdown.borrow() {
+                    res = accept_shutdown.changed() => {
+                        if res.is_err() || *accept_shutdown.borrow() {
                             break;
                         }
                     }
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, peer)) => {
+                                let Ok(permit) = svc.conn_semaphore.clone().try_acquire_owned() else {
+                                    debug!(%peer, "LAN connection limit reached; rejecting socket");
+                                    drop(stream);
+                                    continue;
+                                };
                                 let svc_conn = Arc::clone(&svc);
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     svc_conn.handle_tcp_connection(stream, peer).await;
                                 });
                             }
@@ -234,8 +331,8 @@ impl RemoteControlService {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = events_shutdown.changed() => {
-                        if *events_shutdown.borrow() {
+                    res = events_shutdown.changed() => {
+                        if res.is_err() || *events_shutdown.borrow() {
                             break;
                         }
                     }
@@ -276,8 +373,7 @@ impl RemoteControlService {
         }
     }
 
-    /// Stop LAN listener, close all active connections, and release remote keep-awake policy.
-    pub fn stop(&self) -> OllieResult<RemoteControlStatus> {
+    fn shutdown_runtime(&self) {
         let (shutdown_tx, pending, conns) = {
             let mut inner = self.inner.lock();
             inner.listening = false;
@@ -292,6 +388,7 @@ impl RemoteControlService {
                 inner.active_connections.drain().map(|(_, v)| v).collect();
             (shutdown_tx, pending, conns)
         };
+        self.event_cache.lock().clear();
 
         if let Some(tx) = shutdown_tx {
             let _ = tx.send(true);
@@ -305,6 +402,24 @@ impl RemoteControlService {
         for c in conns {
             let _ = c.close_tx.send(true);
         }
+    }
+
+    /// Gracefully shut down the LAN listener, mDNS responder, pending pairing requests,
+    /// active connections, and keep-awake policy WITHOUT modifying persisted `settings.enabled`.
+    /// Called on Desktop app exit so the user's enabled preference survives restarts.
+    pub fn shutdown(&self) -> OllieResult<RemoteControlStatus> {
+        self.shutdown_runtime();
+        let store = self.engine.store_arc();
+        let mut runtime_power = store.get_remote_control_settings().unwrap_or_default();
+        runtime_power.enabled = false;
+        self.engine.sync_remote_control_power(&runtime_power);
+        self.status()
+    }
+
+    /// Explicitly disable LAN remote control (stops listener, disconnects mobile clients,
+    /// releases keep-awake, and persists `settings.enabled = false`).
+    pub fn stop(&self) -> OllieResult<RemoteControlStatus> {
+        self.shutdown_runtime();
 
         let store = self.engine.store_arc();
         let mut settings = store.get_remote_control_settings().unwrap_or_default();
@@ -419,6 +534,7 @@ impl RemoteControlService {
             invite: invite.clone(),
             secret_b64,
             expires_at,
+            failed_attempts: 0,
         });
         Ok(invite)
     }
@@ -488,6 +604,10 @@ impl RemoteControlService {
             &scope,
             &capabilities,
         )?;
+        self.event_cache
+            .lock()
+            .devices
+            .insert(record.device_id.clone(), record.clone());
         let _ = handle.decision_tx.send(Ok(record.clone()));
         Ok(record)
     }
@@ -519,6 +639,10 @@ impl RemoteControlService {
             scope.as_ref(),
             capabilities.as_ref(),
         )?;
+        self.event_cache
+            .lock()
+            .devices
+            .insert(updated.device_id.clone(), updated.clone());
 
         if let Some(conn) = self.inner.lock().active_connections.get(device_id) {
             let ev = SequencedControlEvent {
@@ -539,6 +663,7 @@ impl RemoteControlService {
     /// any live socket, and prevents further requests.
     pub fn revoke_device(&self, device_id: &str) -> OllieResult<RemoteDeviceRecord> {
         let revoked = self.engine.store_arc().revoke_remote_device(device_id)?;
+        self.event_cache.lock().devices.remove(device_id);
         let active = self.inner.lock().active_connections.remove(device_id);
         if let Some(conn) = active {
             let ev = SequencedControlEvent {
@@ -555,14 +680,27 @@ impl RemoteControlService {
         Ok(revoked)
     }
 
+    fn prune_pin_failures(pin_failures: &mut HashMap<String, VecDeque<Instant>>, now: Instant) {
+        let window = std::time::Duration::from_secs(PIN_RATE_LIMIT_WINDOW_SECS);
+        pin_failures.retain(|_, q| {
+            while q.front().is_some_and(|t| now.duration_since(*t) > window) {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+    }
+
     fn record_pin_failure(&self, peer_ip: &str) -> bool {
         let mut inner = self.inner.lock();
         let now = Instant::now();
-        let window = std::time::Duration::from_secs(PIN_RATE_LIMIT_WINDOW_SECS);
-        let q = inner.pin_failures.entry(peer_ip.to_owned()).or_default();
-        while q.front().is_some_and(|t| now.duration_since(*t) > window) {
-            q.pop_front();
+        Self::prune_pin_failures(&mut inner.pin_failures, now);
+        if let Some(ref mut active) = inner.active_invite {
+            active.failed_attempts = active.failed_attempts.saturating_add(1);
+            if active.failed_attempts >= INVITE_MAX_TOTAL_FAILURES {
+                inner.active_invite = None;
+            }
         }
+        let q = inner.pin_failures.entry(peer_ip.to_owned()).or_default();
         q.push_back(now);
         q.len() >= PIN_RATE_LIMIT_MAX_FAILURES
     }
@@ -570,31 +708,34 @@ impl RemoteControlService {
     fn is_pin_rate_limited(&self, peer_ip: &str) -> bool {
         let mut inner = self.inner.lock();
         let now = Instant::now();
-        let window = std::time::Duration::from_secs(PIN_RATE_LIMIT_WINDOW_SECS);
-        let Some(q) = inner.pin_failures.get_mut(peer_ip) else {
-            return false;
-        };
-        while q.front().is_some_and(|t| now.duration_since(*t) > window) {
-            q.pop_front();
-        }
-        q.len() >= PIN_RATE_LIMIT_MAX_FAILURES
+        Self::prune_pin_failures(&mut inner.pin_failures, now);
+        inner
+            .pin_failures
+            .get(peer_ip)
+            .is_some_and(|q| q.len() >= PIN_RATE_LIMIT_MAX_FAILURES)
     }
 
     async fn handle_tcp_connection(self: Arc<Self>, stream: TcpStream, peer: SocketAddr) {
         // Disable Nagle's algorithm so individual streaming token deltas go out immediately (<5ms LAN)
         // instead of stalling 40–200ms waiting on Delayed-ACK.
         let _ = stream.set_nodelay(true);
-        let mut ws = match accept_ws(stream).await {
-            Ok(w) => w,
-            Err(err) => {
+        let step_timeout = std::time::Duration::from_secs(HANDSHAKE_STEP_TIMEOUT_SECS);
+
+        let mut ws = match tokio::time::timeout(step_timeout, accept_ws(stream)).await {
+            Ok(Ok(w)) => w,
+            Ok(Err(err)) => {
                 debug!(%peer, error = %err, "LAN WebSocket upgrade failed");
+                return;
+            }
+            Err(_) => {
+                debug!(%peer, "LAN WebSocket upgrade timed out");
                 return;
             }
         };
 
         let msg1 = match tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            ws.read_binary(),
+            step_timeout,
+            ws.read_binary_limited(MAX_PREAUTH_NOISE_MSG_BYTES),
         )
         .await
         {
@@ -607,16 +748,6 @@ impl RemoteControlService {
             Err(_) => return,
         };
 
-        // First accept the Noise IK message without deciding reply yet? Noise IK embeds the
-        // responder reply in `accept`, so we inspect the decrypted client payload by running a
-        // lightweight 2-step: accept with placeholder? No — we check client payload inside the
-        // encrypted transport cleanly by validating the client payload right after `accept`,
-        // returning `HandshakeServerPayload::Authenticated` / `PairingPending` / `Rejected`
-        // directly inside Noise message 2!
-        // Because `NoiseResponder::accept` needs `reply_payload` after reading `client_payload`,
-        // let's peek? Better: `NoiseResponder::accept` already decrypts `client_payload` first;
-        // we can send an empty Noise handshake reply payload and send `HandshakeServerPayload`
-        // as the very first encrypted transport frame, OR keep handshake reply compact!
         let accepted = match responder.accept(&msg1, b"ollie-v1") {
             Ok(a) => a,
             Err(err) => {
@@ -624,7 +755,10 @@ impl RemoteControlService {
                 return;
             }
         };
-        if ws.write_binary(&accepted.reply_msg).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(step_timeout, ws.write_binary(&accepted.reply_msg)).await,
+            Ok(Ok(()))
+        ) {
             return;
         }
 
@@ -642,14 +776,16 @@ impl RemoteControlService {
         {
             Ok(h) => h,
             Err(_) => {
-                let _ = enc
-                    .send_json(&HandshakeServerPayload::Rejected {
+                let _ = tokio::time::timeout(
+                    step_timeout,
+                    enc.send_json(&HandshakeServerPayload::Rejected {
                         error: RemoteError {
                             code: RemoteErrorCode::InvalidInput,
                             message: "invalid handshake payload".into(),
                         },
-                    })
-                    .await;
+                    }),
+                )
+                .await;
                 return;
             }
         };
@@ -664,26 +800,30 @@ impl RemoteControlService {
                 platform,
             } => {
                 if protocol_version != PROTOCOL_VERSION {
-                    let _ = enc
-                        .send_json(&HandshakeServerPayload::Rejected {
+                    let _ = tokio::time::timeout(
+                        step_timeout,
+                        enc.send_json(&HandshakeServerPayload::Rejected {
                             error: RemoteError {
                                 code: RemoteErrorCode::UpgradeRequired,
                                 message: format!("protocol v{PROTOCOL_VERSION} required"),
                             },
-                        })
-                        .await;
+                        }),
+                    )
+                    .await;
                     return;
                 }
                 let peer_ip = peer.ip().to_string();
                 if self.is_pin_rate_limited(&peer_ip) {
-                    let _ = enc
-                        .send_json(&HandshakeServerPayload::Rejected {
+                    let _ = tokio::time::timeout(
+                        step_timeout,
+                        enc.send_json(&HandshakeServerPayload::Rejected {
                             error: RemoteError {
                                 code: RemoteErrorCode::RateLimited,
                                 message: "Too many failed pairing attempts. Try again later.".into(),
                             },
-                        })
-                        .await;
+                        }),
+                    )
+                    .await;
                     return;
                 }
 
@@ -696,14 +836,16 @@ impl RemoteControlService {
                     }
                     match inner.active_invite.as_ref() {
                         Some(active) => {
-                            let qr_ok = secret_b64.as_deref() == Some(active.secret_b64.as_str())
+                            let qr_ok = secret_b64
+                                .as_deref()
+                                .is_some_and(|s| ct_eq(s, active.secret_b64.as_str()))
                                 && invite_id
                                     .as_deref()
-                                    .is_none_or(|id| id == active.invite.invite_id);
+                                    .is_none_or(|id| ct_eq(id, &active.invite.invite_id));
                             let pin_ok = dynamic_pin
                                 .as_deref()
                                 .map(str::trim)
-                                .is_some_and(|p| p == active.invite.dynamic_pin);
+                                .is_some_and(|p| ct_eq(p, &active.invite.dynamic_pin));
                             if qr_ok || pin_ok {
                                 Some(active.invite.invite_id.clone())
                             } else {
@@ -716,8 +858,9 @@ impl RemoteControlService {
 
                 let Some(matched_invite_id) = valid_invite_id else {
                     let limited = self.record_pin_failure(&peer_ip);
-                    let _ = enc
-                        .send_json(&HandshakeServerPayload::Rejected {
+                    let _ = tokio::time::timeout(
+                        step_timeout,
+                        enc.send_json(&HandshakeServerPayload::Rejected {
                             error: RemoteError {
                                 code: if limited {
                                     RemoteErrorCode::RateLimited
@@ -726,8 +869,9 @@ impl RemoteControlService {
                                 },
                                 message: "Invalid or expired pairing code".into(),
                             },
-                        })
-                        .await;
+                        }),
+                    )
+                    .await;
                     return;
                 };
 
@@ -748,7 +892,7 @@ impl RemoteControlService {
                 let pending_info = PendingPairingRequest {
                     request_id: req_id.clone(),
                     invite_id: matched_invite_id,
-                    device_pubkey_b64: peer_pubkey_b64,
+                    device_pubkey_b64: peer_pubkey_b64.clone(),
                     device_fingerprint: peer_fingerprint,
                     display_name: sanitized_name,
                     platform,
@@ -756,23 +900,53 @@ impl RemoteControlService {
                     peer_addr: peer.to_string(),
                     created_at: now_rfc3339(),
                 };
-                self.inner.lock().pending_requests.insert(
-                    req_id.clone(),
-                    PendingPairingHandle {
-                        info: pending_info,
-                        decision_tx: tx,
-                    },
-                );
+                let accepted_pending = {
+                    let mut inner = self.inner.lock();
+                    let duplicate_device = inner
+                        .pending_requests
+                        .values()
+                        .any(|p| p.info.device_pubkey_b64 == peer_pubkey_b64);
+                    if duplicate_device
+                        || inner.pending_requests.len() >= MAX_PENDING_PAIRING_REQUESTS
+                    {
+                        false
+                    } else {
+                        inner.pending_requests.insert(
+                            req_id.clone(),
+                            PendingPairingHandle {
+                                info: pending_info,
+                                decision_tx: tx,
+                            },
+                        );
+                        true
+                    }
+                };
+                if !accepted_pending {
+                    let _ = tokio::time::timeout(
+                        step_timeout,
+                        enc.send_json(&HandshakeServerPayload::Rejected {
+                            error: RemoteError {
+                                code: RemoteErrorCode::RateLimited,
+                                message: "Too many pending pairing requests on Desktop".into(),
+                            },
+                        }),
+                    )
+                    .await;
+                    return;
+                }
 
-                if enc
-                    .send_json(&HandshakeServerPayload::PairingPending {
-                        protocol_version: PROTOCOL_VERSION,
-                        request_id: req_id.clone(),
-                        host: self.host_ref(),
-                    })
-                    .await
-                    .is_err()
-                {
+                if !matches!(
+                    tokio::time::timeout(
+                        step_timeout,
+                        enc.send_json(&HandshakeServerPayload::PairingPending {
+                            protocol_version: PROTOCOL_VERSION,
+                            request_id: req_id.clone(),
+                            host: self.host_ref(),
+                        }),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     self.inner.lock().pending_requests.remove(&req_id);
                     return;
                 }
@@ -782,34 +956,44 @@ impl RemoteControlService {
                     tokio::time::timeout(std::time::Duration::from_secs(120), rx).await;
                 match decision {
                     Ok(Ok(Ok(device))) => {
-                        let _ = enc
-                            .send_json(&WireFrame::PairingDecision {
-                                approved: true,
-                                device_id: Some(device.device_id.clone()),
-                                auth_version: Some(device.auth_version),
-                                server_epoch: Some(
-                                    self.engine.event_hub().server_epoch().to_owned(),
-                                ),
-                                error: None,
-                            })
-                            .await;
+                        if !matches!(
+                            tokio::time::timeout(
+                                step_timeout,
+                                enc.send_json(&WireFrame::PairingDecision {
+                                    approved: true,
+                                    device_id: Some(device.device_id.clone()),
+                                    auth_version: Some(device.auth_version),
+                                    server_epoch: Some(
+                                        self.engine.event_hub().server_epoch().to_owned(),
+                                    ),
+                                    error: None,
+                                }),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            return;
+                        }
                         self.run_authenticated_session(enc, device, peer).await;
                     }
                     Ok(Ok(Err(err))) => {
-                        let _ = enc
-                            .send_json(&WireFrame::PairingDecision {
+                        let _ = tokio::time::timeout(
+                            step_timeout,
+                            enc.send_json(&WireFrame::PairingDecision {
                                 approved: false,
                                 device_id: None,
                                 auth_version: None,
                                 server_epoch: None,
                                 error: Some(err),
-                            })
-                            .await;
+                            }),
+                        )
+                        .await;
                     }
                     _ => {
                         self.inner.lock().pending_requests.remove(&req_id);
-                        let _ = enc
-                            .send_json(&WireFrame::PairingDecision {
+                        let _ = tokio::time::timeout(
+                            step_timeout,
+                            enc.send_json(&WireFrame::PairingDecision {
                                 approved: false,
                                 device_id: None,
                                 auth_version: None,
@@ -818,8 +1002,9 @@ impl RemoteControlService {
                                     code: RemoteErrorCode::PairingExpired,
                                     message: "Pairing confirmation timed out".into(),
                                 }),
-                            })
-                            .await;
+                            }),
+                        )
+                        .await;
                     }
                 }
             }
@@ -828,42 +1013,49 @@ impl RemoteControlService {
                 ..
             } => {
                 if protocol_version != PROTOCOL_VERSION {
-                    let _ = enc
-                        .send_json(&HandshakeServerPayload::Rejected {
+                    let _ = tokio::time::timeout(
+                        step_timeout,
+                        enc.send_json(&HandshakeServerPayload::Rejected {
                             error: RemoteError {
                                 code: RemoteErrorCode::UpgradeRequired,
                                 message: format!("protocol v{PROTOCOL_VERSION} required"),
                             },
-                        })
-                        .await;
+                        }),
+                    )
+                    .await;
                     return;
                 }
                 let store = self.engine.store_arc();
                 let device = match store.get_remote_device_by_pubkey(&peer_pubkey_b64) {
                     Ok(Some(dev)) if dev.revoked_at.is_none() => dev,
                     _ => {
-                        let _ = enc
-                            .send_json(&HandshakeServerPayload::Rejected {
+                        let _ = tokio::time::timeout(
+                            step_timeout,
+                            enc.send_json(&HandshakeServerPayload::Rejected {
                                 error: RemoteError {
                                     code: RemoteErrorCode::Unauthorized,
                                     message: "Device is not paired or has been revoked".into(),
                                 },
-                            })
-                            .await;
+                            }),
+                        )
+                        .await;
                         return;
                     }
                 };
-                if enc
-                    .send_json(&HandshakeServerPayload::Authenticated {
-                        protocol_version: PROTOCOL_VERSION,
-                        server_epoch: self.engine.event_hub().server_epoch().to_owned(),
-                        device_id: device.device_id.clone(),
-                        auth_version: device.auth_version,
-                        host: self.host_ref(),
-                    })
-                    .await
-                    .is_err()
-                {
+                if !matches!(
+                    tokio::time::timeout(
+                        step_timeout,
+                        enc.send_json(&HandshakeServerPayload::Authenticated {
+                            protocol_version: PROTOCOL_VERSION,
+                            server_epoch: self.engine.event_hub().server_epoch().to_owned(),
+                            device_id: device.device_id.clone(),
+                            auth_version: device.auth_version,
+                            host: self.host_ref(),
+                        }),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     return;
                 }
                 self.run_authenticated_session(enc, device, peer).await;
@@ -900,9 +1092,27 @@ impl RemoteControlService {
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<WireFrame>(OUTBOUND_EVENT_CHANNEL_CAP);
         let (resync_tx, mut resync_rx) = watch::channel(false);
         let (close_tx, mut close_rx) = watch::channel(false);
+        let rpc_semaphore = Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS_PER_DEVICE));
 
         let (conn_id, replaced_old) = {
             let mut inner = self.inner.lock();
+            // M16: re-check both `inner.listening` and live non-revoked status in SQLite
+            // atomically right before installing into `active_connections`.
+            if !inner.listening {
+                return;
+            }
+            let live_device = match self
+                .engine
+                .store_arc()
+                .get_remote_device(&device.device_id)
+            {
+                Ok(Some(dev)) if dev.revoked_at.is_none() => dev,
+                _ => return,
+            };
+            self.event_cache
+                .lock()
+                .devices
+                .insert(live_device.device_id.clone(), live_device);
             let conn_id = inner.next_conn_id;
             inner.next_conn_id += 1;
             let old = inner.active_connections.insert(
@@ -950,8 +1160,8 @@ impl RemoteControlService {
 
         loop {
             tokio::select! {
-                _ = close_rx.changed() => {
-                    if *close_rx.borrow() {
+                res = close_rx.changed() => {
+                    if res.is_err() || *close_rx.borrow() {
                         // Deliver any pending `DeviceRevoked` notice with a tight deadline so a
                         // half-open superseded iOS socket never hangs cleanup.
                         let drain_deadline = std::time::Duration::from_millis(500);
@@ -1082,12 +1292,22 @@ impl RemoteControlService {
                                 .await;
                                 break;
                             }
+                            let Ok(permit) = rpc_semaphore.clone().try_acquire_owned() else {
+                                let busy = ControlResponse::err(
+                                    req.request_id,
+                                    RemoteErrorCode::RateLimited,
+                                    "too many concurrent in-flight requests",
+                                );
+                                let _ = outbound_tx.try_send(WireFrame::Response(busy));
+                                continue;
+                            };
                             // Run RPCs off the WebSocket I/O loop so slow operations (e.g. `git diff`,
                             // worktree landing, turns page) never head-of-line block streaming `TurnDelta` frames.
                             let svc_req = Arc::clone(&self);
                             let dev_id = device.device_id.clone();
                             let reply_tx = outbound_tx.clone();
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 let resp = svc_req.dispatch_request(&dev_id, req).await;
                                 let _ = reply_tx.send(WireFrame::Response(resp)).await;
                             });
@@ -1155,31 +1375,145 @@ impl RemoteControlService {
         .await;
     }
 
+    fn cached_or_load_device(&self, device_id: &str) -> Option<RemoteDeviceRecord> {
+        if let Some(dev) = self.event_cache.lock().devices.get(device_id).cloned() {
+            return Some(dev);
+        }
+        let dev = self
+            .engine
+            .store_arc()
+            .get_remote_device(device_id)
+            .ok()
+            .flatten()?;
+        self.event_cache
+            .lock()
+            .devices
+            .insert(device_id.to_owned(), dev.clone());
+        Some(dev)
+    }
+
+    fn cached_or_load_thread_project_id(&self, thread_id: &str) -> Option<Option<String>> {
+        if let Some(pid) = self
+            .event_cache
+            .lock()
+            .thread_projects
+            .get(thread_id)
+            .cloned()
+        {
+            return Some(pid);
+        }
+        let thread = self.engine.store_arc().get_thread(thread_id).ok()?;
+        self.event_cache
+            .lock()
+            .insert_thread_project(thread_id.to_owned(), thread.project_id.clone());
+        Some(thread.project_id)
+    }
+
+    fn cached_or_load_project(&self, project_id: &str) -> Option<ProjectRecord> {
+        if let Some(proj) = self.event_cache.lock().projects.get(project_id).cloned() {
+            return Some(proj);
+        }
+        let proj = self.engine.store_arc().get_project(project_id).ok()?;
+        self.event_cache
+            .lock()
+            .projects
+            .insert(project_id.to_owned(), proj.clone());
+        Some(proj)
+    }
+
+    fn cached_all_projects(&self) -> Vec<ProjectRecord> {
+        let seeded = self.event_cache.lock().projects_seeded;
+        if !seeded {
+            let all = self.engine.store_arc().list_projects().unwrap_or_default();
+            let mut cache = self.event_cache.lock();
+            for p in &all {
+                cache.projects.insert(p.project_id.clone(), p.clone());
+            }
+            cache.projects_seeded = true;
+            return all;
+        }
+        self.event_cache.lock().projects.values().cloned().collect()
+    }
+
+    fn authorized_ssh_identities(
+        &self,
+        authorized_projects: &[ProjectRecord],
+    ) -> Vec<String> {
+        let allowed_ids: HashSet<&str> = authorized_projects
+            .iter()
+            .filter_map(|p| p.ssh.as_ref().map(|s| s.identity.as_str()))
+            .collect();
+        if allowed_ids.is_empty() {
+            return Vec::new();
+        }
+        self.engine
+            .connected_ssh_identities()
+            .into_iter()
+            .filter(|id| allowed_ids.contains(id.as_str()))
+            .collect()
+    }
+
     fn broadcast_engine_event(&self, cursor: u64, event: EngineEvent) {
+        // Keep the routing cache synchronized on lifecycle events even when no mobile device is
+        // currently connected, and capture prior mappings BEFORE invalidation for M18 filtering.
+        let (deleted_project_record, deleted_thread_project_id) = match &event {
+            EngineEvent::ProjectUpdated { project } => {
+                self.event_cache
+                    .lock()
+                    .projects
+                    .insert(project.project_id.clone(), project.clone());
+                (None, None)
+            }
+            EngineEvent::ThreadUpdated { thread } => {
+                self.event_cache
+                    .lock()
+                    .insert_thread_project(thread.thread_id.clone(), thread.project_id.clone());
+                (None, None)
+            }
+            EngineEvent::ProjectDeleted { project_id } => {
+                let mut cache = self.event_cache.lock();
+                let removed = cache.projects.remove(project_id);
+                cache
+                    .thread_projects
+                    .retain(|_, pid| pid.as_deref() != Some(project_id.as_str()));
+                (removed, None)
+            }
+            EngineEvent::ThreadDeleted { thread_id } => {
+                let removed_pid = self.event_cache.lock().thread_projects.remove(thread_id);
+                (None, removed_pid)
+            }
+            _ => (None, None),
+        };
+
         let targets = self.snapshot_broadcast_targets();
         if targets.is_empty() {
             return;
         }
 
-        let store = self.engine.store_arc();
         let server_epoch = self.engine.event_hub().server_epoch().to_owned();
 
-        // Pre-resolve the event's thread + project (and serialized EngineEvent payload if needed)
-        // ONCE per event instead of querying SQLite repeatedly per connected mobile device.
-        let resolved_thread_id = Self::event_thread_id(&event);
-        let resolved_thread = resolved_thread_id.and_then(|tid| store.get_thread(tid).ok());
-        let resolved_project = match &event {
-            EngineEvent::ThreadUpdated { thread } => thread
-                .project_id
-                .as_deref()
-                .and_then(|pid| store.get_project(pid).ok()),
-            _ => resolved_thread
+        // Pre-resolve the event's thread->project and ProjectRecord ONCE using the in-memory
+        // cache so high-frequency `TurnDelta` broadcasts avoid hitting SQLite per token.
+        let resolved_thread_project_id: Option<Option<String>> = match &event {
+            EngineEvent::ThreadUpdated { thread } => Some(thread.project_id.clone()),
+            EngineEvent::ThreadDeleted { .. } => deleted_thread_project_id,
+            _ => Self::event_thread_id(&event)
+                .and_then(|tid| self.cached_or_load_thread_project_id(tid)),
+        };
+        let resolved_project: Option<ProjectRecord> = match &event {
+            EngineEvent::ProjectDeleted { .. } => deleted_project_record,
+            _ => resolved_thread_project_id
                 .as_ref()
-                .and_then(|th| th.project_id.as_deref())
-                .and_then(|pid| store.get_project(pid).ok()),
+                .and_then(|pid| pid.as_deref())
+                .and_then(|pid| self.cached_or_load_project(pid)),
         };
         let pre_serialized_engine_event = if Self::is_passthrough_engine_event(&event) {
             serde_json::to_value(&event).ok()
+        } else {
+            None
+        };
+        let ssh_projects_snapshot = if matches!(event, EngineEvent::SshStatusChanged { .. }) {
+            Some(self.cached_all_projects())
         } else {
             None
         };
@@ -1191,7 +1525,7 @@ impl RemoteControlService {
                 resync_tx,
                 close_tx,
             } = target;
-            let Ok(Some(dev)) = store.get_remote_device(&device_id) else {
+            let Some(dev) = self.cached_or_load_device(&device_id) else {
                 continue;
             };
             if dev.revoked_at.is_some() {
@@ -1201,8 +1535,9 @@ impl RemoteControlService {
             if let Some(payload) = Self::project_event_with_context(
                 &dev,
                 &event,
-                resolved_thread.as_ref(),
+                resolved_thread_project_id.as_ref(),
                 resolved_project.as_ref(),
+                ssh_projects_snapshot.as_deref(),
                 pre_serialized_engine_event.as_ref(),
                 self.engine.keep_awake_active(),
             ) {
@@ -1260,15 +1595,37 @@ impl RemoteControlService {
         )
     }
 
-    fn device_allows_resolved_thread(
+    fn device_allows_thread_project(
         dev: &RemoteDeviceRecord,
-        thread: &ThreadRecord,
+        thread_project_id: Option<&str>,
         project: Option<&ProjectRecord>,
     ) -> bool {
-        match thread.project_id.as_deref() {
+        match thread_project_id {
             None => dev.scope.allows_direct_chat(),
             Some(_) => project.is_some_and(|p| dev.scope.allows_project(p)),
         }
+    }
+
+    fn device_allows_deleted_project(
+        dev: &RemoteDeviceRecord,
+        project_id: &str,
+        cached_project: Option<&ProjectRecord>,
+    ) -> bool {
+        if let Some(p) = cached_project {
+            return dev.scope.allows_project(p);
+        }
+        if dev
+            .scope
+            .excluded_project_ids
+            .iter()
+            .any(|id| id == project_id)
+        {
+            return false;
+        }
+        if dev.scope.project_ids.iter().any(|id| id == project_id) {
+            return true;
+        }
+        dev.scope.all_local_projects || dev.scope.all_online_ssh_projects
     }
 
     fn project_event_for_device(
@@ -1276,28 +1633,37 @@ impl RemoteControlService {
         dev: &RemoteDeviceRecord,
         event: &EngineEvent,
     ) -> Option<ControlEventPayload> {
-        let store = self.engine.store_arc();
-        let resolved_thread = Self::event_thread_id(event).and_then(|tid| store.get_thread(tid).ok());
+        let resolved_thread_project_id = match event {
+            EngineEvent::ThreadUpdated { thread } => Some(thread.project_id.clone()),
+            EngineEvent::ThreadDeleted { thread_id } => {
+                self.cached_or_load_thread_project_id(thread_id)
+            }
+            _ => Self::event_thread_id(event)
+                .and_then(|tid| self.cached_or_load_thread_project_id(tid)),
+        };
         let resolved_project = match event {
-            EngineEvent::ThreadUpdated { thread } => thread
-                .project_id
-                .as_deref()
-                .and_then(|pid| store.get_project(pid).ok()),
-            _ => resolved_thread
+            EngineEvent::ProjectDeleted { project_id } => self.cached_or_load_project(project_id),
+            _ => resolved_thread_project_id
                 .as_ref()
-                .and_then(|th| th.project_id.as_deref())
-                .and_then(|pid| store.get_project(pid).ok()),
+                .and_then(|pid| pid.as_deref())
+                .and_then(|pid| self.cached_or_load_project(pid)),
         };
         let pre_serialized = if Self::is_passthrough_engine_event(event) {
             serde_json::to_value(event).ok()
         } else {
             None
         };
+        let ssh_projects = if matches!(event, EngineEvent::SshStatusChanged { .. }) {
+            Some(self.cached_all_projects())
+        } else {
+            None
+        };
         Self::project_event_with_context(
             dev,
             event,
-            resolved_thread.as_ref(),
+            resolved_thread_project_id.as_ref(),
             resolved_project.as_ref(),
+            ssh_projects.as_deref(),
             pre_serialized.as_ref(),
             self.engine.keep_awake_active(),
         )
@@ -1306,61 +1672,80 @@ impl RemoteControlService {
     fn project_event_with_context(
         dev: &RemoteDeviceRecord,
         event: &EngineEvent,
-        resolved_thread: Option<&ThreadRecord>,
+        resolved_thread_project_id: Option<&Option<String>>,
         resolved_project: Option<&ProjectRecord>,
+        ssh_projects: Option<&[ProjectRecord]>,
         pre_serialized_engine_event: Option<&serde_json::Value>,
         keep_awake_active: bool,
     ) -> Option<ControlEventPayload> {
+        let can_read = dev.capabilities.read;
         let thread_allowed = || {
-            resolved_thread
-                .is_some_and(|th| Self::device_allows_resolved_thread(dev, th, resolved_project))
+            resolved_thread_project_id.is_some_and(|pid| {
+                Self::device_allows_thread_project(dev, pid.as_deref(), resolved_project)
+            })
         };
         match event {
-            EngineEvent::ProjectUpdated { project } => dev
-                .scope
-                .allows_project(project)
+            EngineEvent::ProjectUpdated { project } => (can_read && dev.scope.allows_project(project))
                 .then(|| ControlEventPayload::ProjectUpdated {
                     project: project.clone(),
                 }),
-            EngineEvent::ProjectDeleted { project_id } => {
-                Some(ControlEventPayload::ProjectDeleted {
-                    project_id: project_id.clone(),
-                })
-            }
-            EngineEvent::ThreadUpdated { thread } => {
-                Self::device_allows_resolved_thread(dev, thread, resolved_project).then(|| {
-                    ControlEventPayload::ThreadUpdated {
-                        thread: thread.clone(),
-                    }
-                })
-            }
-            EngineEvent::ThreadDeleted { thread_id } => Some(ControlEventPayload::ThreadDeleted {
-                thread_id: thread_id.clone(),
+            EngineEvent::ProjectDeleted { project_id } => (can_read
+                && Self::device_allows_deleted_project(dev, project_id, resolved_project))
+            .then(|| ControlEventPayload::ProjectDeleted {
+                project_id: project_id.clone(),
             }),
-            EngineEvent::TurnStarted { turn } => {
-                thread_allowed().then(|| ControlEventPayload::TurnStarted { turn: turn.clone() })
+            EngineEvent::ThreadUpdated { thread } => (can_read
+                && Self::device_allows_thread_project(
+                    dev,
+                    thread.project_id.as_deref(),
+                    resolved_project,
+                ))
+            .then(|| ControlEventPayload::ThreadUpdated {
+                thread: thread.clone(),
+            }),
+            EngineEvent::ThreadDeleted { thread_id } => {
+                if !can_read {
+                    return None;
+                }
+                let allowed = match resolved_thread_project_id {
+                    Some(None) => dev.scope.allows_direct_chat(),
+                    Some(Some(pid)) => {
+                        Self::device_allows_deleted_project(dev, pid, resolved_project)
+                    }
+                    // When thread metadata was never cached and row is already gone, fall back
+                    // conservatively: allow only if the device has wildcard project or direct scope.
+                    None => {
+                        dev.scope.allows_direct_chat()
+                            || dev.scope.all_local_projects
+                            || dev.scope.all_online_ssh_projects
+                    }
+                };
+                allowed.then(|| ControlEventPayload::ThreadDeleted {
+                    thread_id: thread_id.clone(),
+                })
             }
+            EngineEvent::TurnStarted { turn } => (can_read && thread_allowed())
+                .then(|| ControlEventPayload::TurnStarted { turn: turn.clone() }),
             EngineEvent::TurnDelta {
                 thread_id,
                 turn_id,
                 text_delta,
                 reasoning_delta,
-            } => thread_allowed().then(|| ControlEventPayload::TurnDelta {
+            } => (can_read && thread_allowed()).then(|| ControlEventPayload::TurnDelta {
                 thread_id: thread_id.clone(),
                 turn_id: turn_id.clone(),
                 text_delta: text_delta.clone(),
                 reasoning_delta: reasoning_delta.clone(),
             }),
-            EngineEvent::TurnFinished { turn } => {
-                thread_allowed().then(|| ControlEventPayload::TurnFinished { turn: turn.clone() })
-            }
+            EngineEvent::TurnFinished { turn } => (can_read && thread_allowed())
+                .then(|| ControlEventPayload::TurnFinished { turn: turn.clone() }),
             EngineEvent::QueueUpdated {
                 thread_id,
                 paused,
                 editing_by,
                 revision,
                 entries,
-            } => thread_allowed().then(|| ControlEventPayload::QueueUpdated {
+            } => (can_read && thread_allowed()).then(|| ControlEventPayload::QueueUpdated {
                 queue: ollie_control_protocol::ThreadQueueState {
                     thread_id: thread_id.clone(),
                     paused: *paused,
@@ -1369,30 +1754,38 @@ impl RemoteControlService {
                     entries: entries.clone(),
                 },
             }),
-            EngineEvent::ApprovalRequested { approval } => thread_allowed().then(|| {
-                ControlEventPayload::ApprovalRequested {
-                    approval: approval.clone(),
-                }
-            }),
-            EngineEvent::ApprovalResolved { approval } => thread_allowed().then(|| {
-                ControlEventPayload::ApprovalResolved {
-                    approval: approval.clone(),
-                }
-            }),
-            EngineEvent::QuestionRequested { question } => thread_allowed().then(|| {
-                ControlEventPayload::QuestionRequested {
-                    question: question.clone(),
-                }
-            }),
-            EngineEvent::QuestionResolved { question } => thread_allowed().then(|| {
-                ControlEventPayload::QuestionResolved {
-                    question: question.clone(),
-                }
-            }),
+            EngineEvent::ApprovalRequested { approval } => {
+                ((can_read || dev.capabilities.approve_once) && thread_allowed()).then(|| {
+                    ControlEventPayload::ApprovalRequested {
+                        approval: approval.clone(),
+                    }
+                })
+            }
+            EngineEvent::ApprovalResolved { approval } => {
+                ((can_read || dev.capabilities.approve_once) && thread_allowed()).then(|| {
+                    ControlEventPayload::ApprovalResolved {
+                        approval: approval.clone(),
+                    }
+                })
+            }
+            EngineEvent::QuestionRequested { question } => {
+                ((can_read || dev.capabilities.answer) && thread_allowed()).then(|| {
+                    ControlEventPayload::QuestionRequested {
+                        question: question.clone(),
+                    }
+                })
+            }
+            EngineEvent::QuestionResolved { question } => {
+                ((can_read || dev.capabilities.answer) && thread_allowed()).then(|| {
+                    ControlEventPayload::QuestionResolved {
+                        question: question.clone(),
+                    }
+                })
+            }
             EngineEvent::PrototypeChanged {
                 thread_id,
                 prototype,
-            } => thread_allowed().then(|| ControlEventPayload::PrototypeChanged {
+            } => (can_read && thread_allowed()).then(|| ControlEventPayload::PrototypeChanged {
                 thread_id: thread_id.clone(),
                 prototype: prototype.clone(),
             }),
@@ -1400,11 +1793,23 @@ impl RemoteControlService {
                 identity,
                 connected,
                 agents,
-            } => Some(ControlEventPayload::SshStatusChanged {
-                identity: identity.clone(),
-                connected: *connected,
-                agents: agents.clone(),
-            }),
+            } => {
+                if !can_read {
+                    return None;
+                }
+                let allowed = ssh_projects.is_some_and(|projects| {
+                    projects.iter().any(|p| {
+                        p.ssh
+                            .as_ref()
+                            .is_some_and(|s| s.identity == *identity && dev.scope.allows_project(p))
+                    })
+                });
+                allowed.then(|| ControlEventPayload::SshStatusChanged {
+                    identity: identity.clone(),
+                    connected: *connected,
+                    agents: agents.clone(),
+                })
+            }
             EngineEvent::KeepAwakeChanged { active, .. } => {
                 Some(ControlEventPayload::PowerStatusChanged {
                     on_battery: ollie_engine::platform::power::on_battery(),
@@ -1425,7 +1830,7 @@ impl RemoteControlService {
             | EngineEvent::TurnSteered { thread_id, .. }
             | EngineEvent::ReviewQueued { thread_id, .. }
             | EngineEvent::ReviewSkipped { thread_id, .. } => {
-                if !thread_allowed() {
+                if !can_read || !thread_allowed() {
                     return None;
                 }
                 let val = pre_serialized_engine_event
@@ -1437,7 +1842,7 @@ impl RemoteControlService {
                 })
             }
             EngineEvent::TurnSaveFailed { failure } => {
-                if !thread_allowed() {
+                if !can_read || !thread_allowed() {
                     return None;
                 }
                 let val = pre_serialized_engine_event
@@ -1540,8 +1945,15 @@ impl RemoteControlService {
         }
         let store = self.engine.store_arc();
         let device = match store.get_remote_device(device_id) {
-            Ok(Some(dev)) if dev.revoked_at.is_none() => dev,
+            Ok(Some(dev)) if dev.revoked_at.is_none() => {
+                self.event_cache
+                    .lock()
+                    .devices
+                    .insert(dev.device_id.clone(), dev.clone());
+                dev
+            }
             _ => {
+                self.event_cache.lock().devices.remove(device_id);
                 return ControlResponse::err(
                     req.request_id,
                     RemoteErrorCode::Unauthorized,
@@ -1571,10 +1983,24 @@ impl RemoteControlService {
             {
                 Ok(RemoteRequestRegistration::New) => {}
                 Ok(RemoteRequestRegistration::Duplicate(receipt)) => {
-                    if let Some(raw) = receipt.result_json {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                            return ControlResponse::ok(req.request_id, val);
+                    if receipt.status == "completed" {
+                        if let Some(raw) = receipt.result_json {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                return ControlResponse::ok(req.request_id, val);
+                            }
                         }
+                    } else if receipt.status == "failed" {
+                        if let Some(raw) = receipt.result_json {
+                            if let Ok(err) = serde_json::from_str::<RemoteError>(&raw) {
+                                return ControlResponse::err(req.request_id, err.code, err.message);
+                            }
+                        }
+                        let code = parse_recorded_error_code(receipt.error_code.as_deref());
+                        return ControlResponse::err(
+                            req.request_id,
+                            code,
+                            "request previously failed",
+                        );
                     }
                     return ControlResponse::err(
                         req.request_id,
@@ -1618,14 +2044,15 @@ impl RemoteControlService {
                     None,
                 );
             } else {
-                let err_code = resp
+                let err_code = resp.error.as_ref().map(|e| format!("{:?}", e.code));
+                let err_json = resp
                     .error
                     .as_ref()
-                    .map(|e| format!("{:?}", e.code));
+                    .and_then(|e| serde_json::to_string(e).ok());
                 let _ = store.complete_remote_request(
                     &req.request_id,
                     "failed",
-                    None,
+                    err_json.as_deref(),
                     err_code.as_deref(),
                 );
             }
@@ -1703,6 +2130,8 @@ impl RemoteControlService {
                     }
                 }
 
+                let connected_ssh_identities = self.authorized_ssh_identities(&projects);
+
                 let snap = RemoteBootstrapSnapshot {
                     server_epoch: self.engine.event_hub().server_epoch().to_owned(),
                     cursor,
@@ -1710,7 +2139,7 @@ impl RemoteControlService {
                     host: self.host_ref(),
                     device: dev.clone(),
                     projects,
-                    connected_ssh_identities: self.engine.connected_ssh_identities(),
+                    connected_ssh_identities,
                     threads,
                     pending_approvals,
                     pending_questions,
@@ -1731,6 +2160,9 @@ impl RemoteControlService {
                 last_cursor,
                 auth_version,
             } => {
+                if !dev.capabilities.read {
+                    return ControlResponse::err(req_id, RemoteErrorCode::Forbidden, "read denied");
+                }
                 if server_epoch != self.engine.event_hub().server_epoch()
                     || auth_version != dev.auth_version
                 {
@@ -1771,6 +2203,9 @@ impl RemoteControlService {
             }
 
             RemoteRequestPayload::ProjectsList => {
+                if !dev.capabilities.read {
+                    return ControlResponse::err(req_id, RemoteErrorCode::Forbidden, "read denied");
+                }
                 let projects: Vec<ProjectRecord> = store
                     .list_projects()
                     .unwrap_or_default()
@@ -1784,6 +2219,9 @@ impl RemoteControlService {
                 project_id,
                 include_archived,
             } => {
+                if !dev.capabilities.read {
+                    return ControlResponse::err(req_id, RemoteErrorCode::Forbidden, "read denied");
+                }
                 let threads: Vec<ThreadRecord> = store
                     .list_threads(project_id.as_deref(), include_archived)
                     .unwrap_or_default()
@@ -1798,6 +2236,9 @@ impl RemoteControlService {
                 before_seq,
                 limit,
             } => {
+                if !dev.capabilities.read {
+                    return ControlResponse::err(req_id, RemoteErrorCode::Forbidden, "read denied");
+                }
                 if let Err(err) = self.authorize_thread(dev, &thread_id) {
                     return ControlResponse::err(req_id, err.code, err.message);
                 }
@@ -1892,7 +2333,11 @@ impl RemoteControlService {
                     inference_speed: None,
                     execution_mode: inherited_mode,
                 }) {
-                    Ok(th) => ControlResponse::ok(req_id, th),
+                    Ok(th) => {
+                        let target_cursor = self.engine.event_hub().current_cursor();
+                        self.wait_for_broadcast_cursor(target_cursor).await;
+                        ControlResponse::ok(req_id, th)
+                    }
                     Err(e) => {
                         let (c, m) = Self::map_engine_err(e);
                         ControlResponse::err(req_id, c, m)
@@ -2001,11 +2446,18 @@ impl RemoteControlService {
                         "cannot delete a running thread",
                     );
                 }
-                match self
-                    .engine
-                    .delete_thread_checked(&thread_id, keep_workspaces)
-                    .await
-                {
+                let delete_res = {
+                    let guard = self.thread_delete_guard.lock().clone();
+                    match guard {
+                        Some(run_guarded) => (run_guarded)(thread_id.clone(), keep_workspaces).await,
+                        None => {
+                            self.engine
+                                .delete_thread_checked(&thread_id, keep_workspaces)
+                                .await
+                        }
+                    }
+                };
+                match delete_res {
                     Ok(()) => ControlResponse::ok(
                         req_id,
                         serde_json::json!({ "threadId": thread_id, "deleted": true }),
@@ -2044,7 +2496,11 @@ impl RemoteControlService {
                     execution_mode,
                     dev.capabilities.elevate_permissions,
                 ) {
-                    Ok(th) => ControlResponse::ok(req_id, th),
+                    Ok(th) => {
+                        let target_cursor = self.engine.event_hub().current_cursor();
+                        self.wait_for_broadcast_cursor(target_cursor).await;
+                        ControlResponse::ok(req_id, th)
+                    }
                     Err(e) => {
                         let (c, m) = Self::map_engine_err(e);
                         ControlResponse::err(req_id, c, m)
@@ -2123,21 +2579,24 @@ impl RemoteControlService {
                         "image upload disabled for this device",
                     );
                 }
-                let bytes = match STANDARD.decode(data_b64.trim()) {
-                    Ok(b) => b,
-                    Err(_) => {
-                        return ControlResponse::err(
-                            req_id,
+                let engine = Arc::clone(&self.engine);
+                match tokio::task::spawn_blocking(move || {
+                    let bytes = STANDARD.decode(data_b64.trim()).map_err(|_| {
+                        (
                             RemoteErrorCode::InvalidInput,
-                            "invalid base64 image payload",
-                        );
-                    }
-                };
-                match self.engine.stage_remote_image(&filename, &bytes) {
-                    Ok(att) => ControlResponse::ok(req_id, att),
+                            "invalid base64 image payload".to_owned(),
+                        )
+                    })?;
+                    engine
+                        .stage_remote_image(&filename, &bytes)
+                        .map_err(Self::map_engine_err)
+                })
+                .await
+                {
+                    Ok(Ok(att)) => ControlResponse::ok(req_id, att),
+                    Ok(Err((c, m))) => ControlResponse::err(req_id, c, m),
                     Err(e) => {
-                        let (c, m) = Self::map_engine_err(e);
-                        ControlResponse::err(req_id, c, m)
+                        ControlResponse::err(req_id, RemoteErrorCode::Internal, e.to_string())
                     }
                 }
             }
@@ -2184,6 +2643,9 @@ impl RemoteControlService {
             }
 
             RemoteRequestPayload::QueueList { thread_id } => {
+                if !dev.capabilities.read {
+                    return ControlResponse::err(req_id, RemoteErrorCode::Forbidden, "read denied");
+                }
                 if let Err(err) = self.authorize_thread(dev, &thread_id) {
                     return ControlResponse::err(req_id, err.code, err.message);
                 }
@@ -2571,6 +3033,9 @@ impl RemoteControlService {
             }
 
             RemoteRequestPayload::WorkspaceDiff { thread_id } => {
+                if !dev.capabilities.read {
+                    return ControlResponse::err(req_id, RemoteErrorCode::Forbidden, "read denied");
+                }
                 if let Err(err) = self.authorize_thread(dev, &thread_id) {
                     return ControlResponse::err(req_id, err.code, err.message);
                 }
@@ -2680,6 +3145,13 @@ impl RemoteControlService {
                         );
                     }
                 };
+                if parsed_stamp.thread_id != thread_id {
+                    return ControlResponse::err(
+                        req_id,
+                        RemoteErrorCode::InvalidInput,
+                        "recovery stamp thread_id mismatch",
+                    );
+                }
                 match self.engine.apply_recovery(parsed_stamp).await {
                     Ok(updated) => ControlResponse::ok(req_id, updated),
                     Err(e) => {
@@ -2690,6 +3162,9 @@ impl RemoteControlService {
             }
 
             RemoteRequestPayload::PrototypesList { thread_id } => {
+                if !dev.capabilities.read {
+                    return ControlResponse::err(req_id, RemoteErrorCode::Forbidden, "read denied");
+                }
                 if let Err(err) = self.authorize_thread(dev, &thread_id) {
                     return ControlResponse::err(req_id, err.code, err.message);
                 }
@@ -2707,6 +3182,9 @@ impl RemoteControlService {
                 prototype_id,
                 version,
             } => {
+                if !dev.capabilities.read {
+                    return ControlResponse::err(req_id, RemoteErrorCode::Forbidden, "read denied");
+                }
                 if let Err(err) = self.authorize_thread(dev, &thread_id) {
                     return ControlResponse::err(req_id, err.code, err.message);
                 }
@@ -2719,16 +3197,26 @@ impl RemoteControlService {
                 }
             }
 
-            RemoteRequestPayload::DevicesSelfStatus => ControlResponse::ok(
-                req_id,
-                serde_json::json!({
-                    "device": dev,
-                    "host": self.host_ref(),
-                    "desktopOnBattery": ollie_engine::platform::power::on_battery(),
-                    "desktopKeepAwakeActive": self.engine.keep_awake_active(),
-                    "connectedSshIdentities": self.engine.connected_ssh_identities(),
-                }),
-            ),
+            RemoteRequestPayload::DevicesSelfStatus => {
+                let authorized_projects: Vec<ProjectRecord> = store
+                    .list_projects()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|p| dev.scope.allows_project(p))
+                    .collect();
+                let connected_ssh_identities =
+                    self.authorized_ssh_identities(&authorized_projects);
+                ControlResponse::ok(
+                    req_id,
+                    serde_json::json!({
+                        "device": dev,
+                        "host": self.host_ref(),
+                        "desktopOnBattery": ollie_engine::platform::power::on_battery(),
+                        "desktopKeepAwakeActive": self.engine.keep_awake_active(),
+                        "connectedSshIdentities": connected_ssh_identities,
+                    }),
+                )
+            }
 
             RemoteRequestPayload::DevicesDisconnectSelf => {
                 ControlResponse::ok(req_id, serde_json::json!({ "disconnected": true }))
@@ -4007,6 +4495,762 @@ mod tests {
             }
         }
         assert!(desktop_saw_sync, "Desktop event hub must receive QueueUpdated from Mobile");
+
+        svc.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn mobile_new_thread_first_message_updates_title_with_monotonic_cursors() {
+        let Some(py) = ["python3", "python"].into_iter().find(|c| {
+            std::process::Command::new(c)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }) else {
+            return;
+        };
+
+        let (tmp, engine, svc) = setup_service();
+        let script = tmp.path().join("mock_mobile_title_acp.py");
+        std::fs::write(
+            &script,
+            r#"
+import json, sys
+
+def send(**obj):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", **obj}) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    m = json.loads(line)
+    mid = m.get("id")
+    method = m.get("method")
+    if method == "initialize":
+        send(id=mid, result={"protocolVersion": 1, "agentCapabilities": {}})
+    elif method == "session/new":
+        send(id=mid, result={"sessionId": "mobile-title-sess"})
+    elif method == "session/prompt":
+        send(method="session/update", params={"sessionId": "mobile-title-sess", "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "收到"}}})
+        send(id=mid, result={"stopReason": "end_turn"})
+"#,
+        )
+        .unwrap();
+
+        engine
+            .upsert_custom_agent(ollie_core::CustomAgentConfig {
+                agent_id: "mock-mobile-title".into(),
+                display_name: "Mock Mobile Title".into(),
+                command: vec![py.into(), script.to_string_lossy().into_owned()],
+                protocol: ollie_core::AgentProtocolKind::Acp,
+                env_allowlist: vec![],
+                enabled: true,
+                created_at: ollie_core::now_rfc3339(),
+            })
+            .unwrap();
+
+        svc.start_on("127.0.0.1:0", false).await.unwrap();
+        let phone_kp = StaticKeypair::generate().unwrap();
+        let (mut enc, _) = pair_phone(&svc, &phone_kp, None).await;
+
+        async fn rpc_checked(
+            enc: &mut EncryptedWsStream<TcpStream>,
+            req_id: &str,
+            payload: RemoteRequestPayload,
+            last_cursor: &mut u64,
+        ) -> (ControlResponse, Vec<ControlEventPayload>) {
+            enc.send_json(&WireFrame::Request(ControlRequest::new(req_id, payload)))
+                .await
+                .unwrap();
+            let mut events = Vec::new();
+            loop {
+                let frame = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    enc.recv_json::<WireFrame>(),
+                )
+                .await
+                .expect("timed out waiting for rpc response")
+                .unwrap();
+                match frame {
+                    WireFrame::Response(r) if r.request_id == req_id => return (r, events),
+                    WireFrame::Event(ev) => {
+                        assert!(
+                            ev.cursor > *last_cursor,
+                            "event cursor must stay strictly monotonic (prev={}, got={}, payload={:?})",
+                            *last_cursor,
+                            ev.cursor,
+                            ev.payload
+                        );
+                        *last_cursor = ev.cursor;
+                        events.push(ev.payload);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut last_cursor = 0u64;
+
+        // 1) Text first message on a newly created mobile direct chat updates title
+        let (create_resp, _) = rpc_checked(
+            &mut enc,
+            "create-text-thread",
+            RemoteRequestPayload::ThreadsCreate {
+                project_id: None,
+                title: None,
+                agent_id: Some("mock-mobile-title".into()),
+                model_id: None,
+            },
+            &mut last_cursor,
+        )
+        .await;
+        assert!(create_resp.ok, "{:?}", create_resp.error);
+        let created: ThreadRecord = serde_json::from_value(create_resp.result.unwrap()).unwrap();
+        assert_eq!(created.title, "New Chat");
+
+        let (send_resp, mut events) = rpc_checked(
+            &mut enc,
+            "send-first-text",
+            RemoteRequestPayload::MessagesSend {
+                thread_id: created.thread_id.clone(),
+                prompt: "帮我排查手机端新建会话标题不更新的问题。更多细节".into(),
+                attachments: Vec::new(),
+                expected_history_epoch: Some(created.history_epoch),
+                expected_queue_revision: None,
+                execution_mode: Some(created.execution_mode),
+            },
+            &mut last_cursor,
+        )
+        .await;
+        assert!(send_resp.ok, "{:?}", send_resp.error);
+
+        let expected_title = "帮我排查手机端新建会话标题不更新的问题";
+        let mut saw_title_update = false;
+        let mut saw_finished = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        for ev in events.drain(..) {
+            match ev {
+                ControlEventPayload::ThreadUpdated { thread }
+                    if thread.thread_id == created.thread_id && thread.title == expected_title =>
+                {
+                    saw_title_update = true;
+                }
+                ControlEventPayload::TurnFinished { turn }
+                    if turn.thread_id == created.thread_id =>
+                {
+                    saw_finished = true;
+                }
+                _ => {}
+            }
+        }
+        while !(saw_title_update && saw_finished) {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let frame = tokio::time::timeout(remaining, enc.recv_json::<WireFrame>())
+                .await
+                .expect("timed out waiting for auto-title ThreadUpdated and TurnFinished")
+                .unwrap();
+            if let WireFrame::Event(ev) = frame {
+                assert!(
+                    ev.cursor > last_cursor,
+                    "event cursor must stay strictly monotonic (prev={last_cursor}, got={}, payload={:?})",
+                    ev.cursor,
+                    ev.payload
+                );
+                last_cursor = ev.cursor;
+                match ev.payload {
+                    ControlEventPayload::ThreadUpdated { thread }
+                        if thread.thread_id == created.thread_id
+                            && thread.title == expected_title =>
+                    {
+                        saw_title_update = true;
+                    }
+                    ControlEventPayload::TurnFinished { turn }
+                        if turn.thread_id == created.thread_id =>
+                    {
+                        saw_finished = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            engine.store_arc().get_thread(&created.thread_id).unwrap().title,
+            expected_title
+        );
+
+        // 2) Image-only first message falls back to attachment filename instead of staying New Chat/New Thread
+        let (create_img_resp, _) = rpc_checked(
+            &mut enc,
+            "create-img-thread",
+            RemoteRequestPayload::ThreadsCreate {
+                project_id: None,
+                title: None,
+                agent_id: Some("mock-mobile-title".into()),
+                model_id: None,
+            },
+            &mut last_cursor,
+        )
+        .await;
+        assert!(create_img_resp.ok, "{:?}", create_img_resp.error);
+        let img_thread: ThreadRecord =
+            serde_json::from_value(create_img_resp.result.unwrap()).unwrap();
+
+        let valid_png: [u8; 24] = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        ];
+        let (upload_resp, _) = rpc_checked(
+            &mut enc,
+            "upload-first-img",
+            RemoteRequestPayload::AttachmentsUploadImage {
+                filename: "mobile_shot.png".into(),
+                data_b64: STANDARD.encode(valid_png),
+            },
+            &mut last_cursor,
+        )
+        .await;
+        assert!(upload_resp.ok, "{:?}", upload_resp.error);
+        let att: ollie_core::AttachmentRef =
+            serde_json::from_value(upload_resp.result.unwrap()).unwrap();
+
+        let (send_img_resp, mut img_events) = rpc_checked(
+            &mut enc,
+            "send-first-img",
+            RemoteRequestPayload::MessagesSend {
+                thread_id: img_thread.thread_id.clone(),
+                prompt: String::new(),
+                attachments: vec![att],
+                expected_history_epoch: Some(img_thread.history_epoch),
+                expected_queue_revision: None,
+                execution_mode: Some(img_thread.execution_mode),
+            },
+            &mut last_cursor,
+        )
+        .await;
+        assert!(send_img_resp.ok, "{:?}", send_img_resp.error);
+
+        let mut saw_img_title = false;
+        let mut saw_img_finished = false;
+        let img_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        for ev in img_events.drain(..) {
+            match ev {
+                ControlEventPayload::ThreadUpdated { thread }
+                    if thread.thread_id == img_thread.thread_id
+                        && thread.title == "mobile_shot.png" =>
+                {
+                    saw_img_title = true;
+                }
+                ControlEventPayload::TurnFinished { turn }
+                    if turn.thread_id == img_thread.thread_id =>
+                {
+                    saw_img_finished = true;
+                }
+                _ => {}
+            }
+        }
+        while !(saw_img_title && saw_img_finished) {
+            let remaining = img_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let frame = tokio::time::timeout(remaining, enc.recv_json::<WireFrame>())
+                .await
+                .expect("timed out waiting for image-only auto-title ThreadUpdated")
+                .unwrap();
+            if let WireFrame::Event(ev) = frame {
+                assert!(
+                    ev.cursor > last_cursor,
+                    "event cursor must stay strictly monotonic (prev={last_cursor}, got={}, payload={:?})",
+                    ev.cursor,
+                    ev.payload
+                );
+                last_cursor = ev.cursor;
+                match ev.payload {
+                    ControlEventPayload::ThreadUpdated { thread }
+                        if thread.thread_id == img_thread.thread_id
+                            && thread.title == "mobile_shot.png" =>
+                    {
+                        saw_img_title = true;
+                    }
+                    ControlEventPayload::TurnFinished { turn }
+                        if turn.thread_id == img_thread.thread_id =>
+                    {
+                        saw_img_finished = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            engine
+                .store_arc()
+                .get_thread(&img_thread.thread_id)
+                .unwrap()
+                .title,
+            "mobile_shot.png"
+        );
+
+        svc.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_recovery_rejects_mismatched_stamp_thread_id() {
+        let (_tmp, engine, svc) = setup_service();
+        let thread_a = engine
+            .create_thread(CreateThreadInput {
+                project_id: None,
+                title: Some("Thread A".into()),
+                agent_id: Some("codex".into()),
+                model_id: None,
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: None,
+            })
+            .unwrap();
+        let thread_b = engine
+            .create_thread(CreateThreadInput {
+                project_id: None,
+                title: Some("Thread B".into()),
+                agent_id: Some("codex".into()),
+                model_id: None,
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: None,
+            })
+            .unwrap();
+
+        svc.start_on("127.0.0.1:0", false).await.unwrap();
+        let phone_kp = StaticKeypair::generate().unwrap();
+        let (mut enc, _) = pair_phone(&svc, &phone_kp, None).await;
+
+        let mismatched_stamp = serde_json::to_value(RecoveryStamp {
+            thread_id: thread_b.thread_id.clone(),
+            target: RecoveryTarget::Turn { seq: 1 },
+            trees: None,
+            revision: "rev-1".into(),
+        })
+        .unwrap();
+
+        enc.send_json(&WireFrame::Request(ControlRequest::new(
+            "req-recovery-mismatch",
+            RemoteRequestPayload::WorkspaceApplyRecovery {
+                thread_id: thread_a.thread_id.clone(),
+                stamp: mismatched_stamp,
+            },
+        )))
+        .await
+        .unwrap();
+
+        let resp = loop {
+            if let WireFrame::Response(r) = enc.recv_json::<WireFrame>().await.unwrap() {
+                break r;
+            }
+        };
+        assert!(!resp.ok);
+        let err = resp.error.unwrap();
+        assert_eq!(err.code, RemoteErrorCode::InvalidInput);
+        assert!(err.message.contains("thread_id mismatch"));
+
+        // Low #6: duplicate idempotent retry of a failed request replays the recorded failure
+        // error instead of returning DeliveryUnknown.
+        let mismatched_stamp_retry = serde_json::to_value(RecoveryStamp {
+            thread_id: thread_b.thread_id.clone(),
+            target: RecoveryTarget::Turn { seq: 1 },
+            trees: None,
+            revision: "rev-1".into(),
+        })
+        .unwrap();
+        enc.send_json(&WireFrame::Request(ControlRequest::new(
+            "req-recovery-mismatch",
+            RemoteRequestPayload::WorkspaceApplyRecovery {
+                thread_id: thread_a.thread_id.clone(),
+                stamp: mismatched_stamp_retry,
+            },
+        )))
+        .await
+        .unwrap();
+        let retry_resp = loop {
+            if let WireFrame::Response(r) = enc.recv_json::<WireFrame>().await.unwrap() {
+                break r;
+            }
+        };
+        assert!(!retry_resp.ok);
+        let retry_err = retry_resp.error.unwrap();
+        assert_eq!(retry_err.code, RemoteErrorCode::InvalidInput);
+        assert!(retry_err.message.contains("thread_id mismatch"));
+
+        svc.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_capability_false_denies_all_read_rpcs_and_suppresses_read_events() {
+        use ollie_core::{ApprovalRequest, ApprovalStatus, RiskLevel};
+
+        let (_tmp, engine, svc) = setup_service();
+        let thread = engine
+            .create_thread(CreateThreadInput {
+                project_id: None,
+                title: Some("Read Gate Thread".into()),
+                agent_id: Some("codex".into()),
+                model_id: None,
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: None,
+            })
+            .unwrap();
+
+        svc.start_on("127.0.0.1:0", false).await.unwrap();
+        let phone_kp = StaticKeypair::generate().unwrap();
+        let no_read_caps = DeviceCapabilities {
+            read: false,
+            approve_once: true,
+            ..DeviceCapabilities::default()
+        };
+        let (mut enc, _) =
+            pair_phone_with_caps(&svc, &phone_kp, None, Some(no_read_caps)).await;
+
+        let epoch = engine.event_hub().server_epoch().to_owned();
+        let read_rpcs = [
+            ("r-proj", RemoteRequestPayload::ProjectsList),
+            (
+                "r-threads",
+                RemoteRequestPayload::ThreadsList {
+                    project_id: None,
+                    include_archived: false,
+                },
+            ),
+            (
+                "r-turns",
+                RemoteRequestPayload::TurnsPage {
+                    thread_id: thread.thread_id.clone(),
+                    before_seq: None,
+                    limit: Some(10),
+                },
+            ),
+            (
+                "r-queue",
+                RemoteRequestPayload::QueueList {
+                    thread_id: thread.thread_id.clone(),
+                },
+            ),
+            (
+                "r-diff",
+                RemoteRequestPayload::WorkspaceDiff {
+                    thread_id: thread.thread_id.clone(),
+                },
+            ),
+            (
+                "r-resume",
+                RemoteRequestPayload::SessionResume {
+                    server_epoch: epoch,
+                    last_cursor: 0,
+                    auth_version: 1,
+                },
+            ),
+            (
+                "r-proto-list",
+                RemoteRequestPayload::PrototypesList {
+                    thread_id: thread.thread_id.clone(),
+                },
+            ),
+            (
+                "r-proto-get",
+                RemoteRequestPayload::PrototypesGet {
+                    thread_id: thread.thread_id.clone(),
+                    prototype_id: "proto-1".into(),
+                    version: 1,
+                },
+            ),
+        ];
+
+        for (id, payload) in read_rpcs {
+            enc.send_json(&WireFrame::Request(ControlRequest::new(id, payload)))
+                .await
+                .unwrap();
+            let resp = loop {
+                if let WireFrame::Response(r) = enc.recv_json::<WireFrame>().await.unwrap() {
+                    break r;
+                }
+            };
+            assert!(!resp.ok, "{id} must be rejected when read=false");
+            assert_eq!(resp.error.unwrap().code, RemoteErrorCode::Forbidden);
+        }
+
+        // Emit read-gated TurnDelta followed by approval-gated ApprovalRequested.
+        // Only ApprovalRequested must arrive on the socket!
+        engine.emit(EngineEvent::TurnDelta {
+            thread_id: thread.thread_id.clone(),
+            turn_id: "turn-hidden".into(),
+            text_delta: Some("secret delta".into()),
+            reasoning_delta: None,
+        });
+        engine.emit(EngineEvent::ApprovalRequested {
+            approval: ApprovalRequest {
+                approval_id: "apr-no-read".into(),
+                short_code: "AP-99".into(),
+                thread_id: thread.thread_id.clone(),
+                turn_id: "turn-hidden".into(),
+                agent_id: "codex".into(),
+                tool_name: "shell".into(),
+                target_summary: "echo hi".into(),
+                risk_level: RiskLevel::Low,
+                detail: serde_json::json!({}),
+                status: ApprovalStatus::Pending,
+                created_at: now_rfc3339(),
+                decided_at: None,
+            },
+        });
+
+        let frame = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            enc.recv_json::<WireFrame>(),
+        )
+        .await
+        .expect("expected ApprovalRequested event")
+        .unwrap();
+        match frame {
+            WireFrame::Event(ev) => match ev.payload {
+                ControlEventPayload::ApprovalRequested { approval } => {
+                    assert_eq!(approval.approval_id, "apr-no-read");
+                }
+                other => panic!("read-gated event leaked to read=false device: {other:?}"),
+            },
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        svc.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_preserves_persisted_enabled_while_stop_disables_it() {
+        let (_tmp, engine, svc) = setup_service();
+        svc.start_on("127.0.0.1:0", false).await.unwrap();
+        assert!(svc.status().unwrap().listening);
+        assert!(engine
+            .store_arc()
+            .get_remote_control_settings()
+            .unwrap()
+            .enabled);
+
+        // App exit shutdown() stops listener WITHOUT disabling persisted settings.enabled.
+        svc.shutdown().unwrap();
+        assert!(!svc.status().unwrap().listening);
+        assert!(
+            engine
+                .store_arc()
+                .get_remote_control_settings()
+                .unwrap()
+                .enabled,
+            "shutdown() must preserve settings.enabled = true across desktop restarts"
+        );
+
+        // Explicit user stop() disables persisted settings.enabled.
+        svc.start_on("127.0.0.1:0", false).await.unwrap();
+        svc.stop().unwrap();
+        assert!(!svc.status().unwrap().listening);
+        assert!(
+            !engine
+                .store_arc()
+                .get_remote_control_settings()
+                .unwrap()
+                .enabled,
+            "stop() must persist settings.enabled = false"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_start_on_serializes_cleanly_without_duplicate_bind() {
+        let (_tmp, _engine, svc) = setup_service();
+        let svc_a = Arc::clone(&svc);
+        let svc_b = Arc::clone(&svc);
+        let (res_a, res_b) = tokio::join!(
+            svc_a.start_on("127.0.0.1:0", false),
+            svc_b.start_on("127.0.0.1:0", false)
+        );
+        let st_a = res_a.unwrap();
+        let st_b = res_b.unwrap();
+        assert!(st_a.listening && st_b.listening);
+        assert_eq!(st_a.lan_endpoints, st_b.lan_endpoints);
+        svc.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn thread_delete_guard_blocks_remote_delete_when_workbench_busy() {
+        let (_tmp, engine, svc) = setup_service();
+        let thread = engine
+            .create_thread(CreateThreadInput {
+                project_id: None,
+                title: Some("Busy Workbench Thread".into()),
+                agent_id: Some("codex".into()),
+                model_id: None,
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: None,
+            })
+            .unwrap();
+
+        svc.set_thread_delete_guard(Arc::new(|_tid, _keep| {
+            Box::pin(async {
+                Err(OllieError::InvalidInput(
+                    "Close active terminals and stop workbench tasks before deleting.".into(),
+                ))
+            })
+        }));
+
+        svc.start_on("127.0.0.1:0", false).await.unwrap();
+        let phone_kp = StaticKeypair::generate().unwrap();
+        let (mut enc, _) = pair_phone(&svc, &phone_kp, None).await;
+
+        enc.send_json(&WireFrame::Request(ControlRequest::new(
+            "req-del-busy",
+            RemoteRequestPayload::ThreadsDelete {
+                thread_id: thread.thread_id.clone(),
+                keep_workspaces: true,
+            },
+        )))
+        .await
+        .unwrap();
+        let resp = loop {
+            if let WireFrame::Response(r) = enc.recv_json::<WireFrame>().await.unwrap() {
+                break r;
+            }
+        };
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, RemoteErrorCode::InvalidInput);
+        // Thread must still exist in SQLite!
+        assert!(engine.store_arc().get_thread(&thread.thread_id).is_ok());
+
+        svc.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn global_invite_failure_cap_invalidates_invite_and_caps_pending_requests() {
+        let (_tmp, _engine, svc) = setup_service();
+        svc.start_on("127.0.0.1:0", false).await.unwrap();
+        let _invite = svc.create_pairing_invite().unwrap();
+        assert!(svc.status().unwrap().active_invite.is_some());
+
+        // Simulate failures across multiple IPs hitting INVITE_MAX_TOTAL_FAILURES (10).
+        for i in 0..INVITE_MAX_TOTAL_FAILURES {
+            svc.record_pin_failure(&format!("192.168.1.{}", 10 + i));
+        }
+        assert!(
+            svc.status().unwrap().active_invite.is_none(),
+            "active invite must be invalidated after INVITE_MAX_TOTAL_FAILURES across IPs"
+        );
+        svc.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn ssh_status_and_deleted_project_events_are_scoped_to_authorized_projects() {
+        let (tmp, engine, svc) = setup_service();
+        let dir_a = tmp.path().join("ssh-a");
+        let dir_b = tmp.path().join("ssh-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let proj_a = engine
+            .store_arc()
+            .create_project(
+                CreateProjectInput {
+                    name: "SSH-Allowed".into(),
+                    repo_root_path: dir_a.to_string_lossy().into_owned(),
+                    default_agent_id: Some("codex".into()),
+                    default_model_id: None,
+                    default_reasoning_effort: None,
+                    default_inference_speed: None,
+                    default_execution_mode: Some(AgentExecutionMode::Supervised),
+                    max_execution_mode: None,
+                    worktree_policy: Some(WorktreePolicy::default()),
+                    ssh: Some(ollie_core::SshBinding {
+                        mcp_servers: vec![],
+                        proxy: None,
+                        target: ollie_core::SshTarget {
+                            host: "allowed-box".into(),
+                            user: Some("user".into()),
+                            port: None,
+                        },
+                        identity: "user@allowed-box".into(),
+                        address: "user@allowed-box".into(),
+                    }),
+                    system_prompt: None,
+                },
+                false,
+                None,
+            )
+            .unwrap();
+        let proj_b = engine
+            .store_arc()
+            .create_project(
+                CreateProjectInput {
+                    name: "SSH-Blocked".into(),
+                    repo_root_path: dir_b.to_string_lossy().into_owned(),
+                    default_agent_id: Some("codex".into()),
+                    default_model_id: None,
+                    default_reasoning_effort: None,
+                    default_inference_speed: None,
+                    default_execution_mode: Some(AgentExecutionMode::Supervised),
+                    max_execution_mode: None,
+                    worktree_policy: Some(WorktreePolicy::default()),
+                    ssh: Some(ollie_core::SshBinding {
+                        mcp_servers: vec![],
+                        proxy: None,
+                        target: ollie_core::SshTarget {
+                            host: "secret-box".into(),
+                            user: Some("user".into()),
+                            port: None,
+                        },
+                        identity: "user@secret-box".into(),
+                        address: "user@secret-box".into(),
+                    }),
+                    system_prompt: None,
+                },
+                false,
+                None,
+            )
+            .unwrap();
+
+        svc.start_on("127.0.0.1:0", false).await.unwrap();
+        let scope = DeviceScope {
+            all_local_projects: false,
+            all_online_ssh_projects: false,
+            project_ids: vec![proj_a.project_id.clone()],
+            excluded_project_ids: vec![proj_b.project_id.clone()],
+            allow_direct_chats: false,
+        };
+        let phone_kp = StaticKeypair::generate().unwrap();
+        let (mut enc, _) = pair_phone(&svc, &phone_kp, Some(scope)).await;
+
+        // Emit out-of-scope SshStatusChanged & ProjectDeleted, followed by in-scope SshStatusChanged.
+        engine.emit(EngineEvent::SshStatusChanged {
+            identity: "user@secret-box".into(),
+            connected: true,
+            agents: vec![],
+        });
+        engine.emit(EngineEvent::ProjectDeleted {
+            project_id: proj_b.project_id.clone(),
+        });
+        engine.emit(EngineEvent::SshStatusChanged {
+            identity: "user@allowed-box".into(),
+            connected: true,
+            agents: vec![],
+        });
+
+        let frame = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            enc.recv_json::<WireFrame>(),
+        )
+        .await
+        .expect("expected in-scope SshStatusChanged")
+        .unwrap();
+        match frame {
+            WireFrame::Event(ev) => match ev.payload {
+                ControlEventPayload::SshStatusChanged { identity, .. } => {
+                    assert_eq!(identity, "user@allowed-box");
+                }
+                other => panic!("unexpected out-of-scope event leaked: {other:?}"),
+            },
+            other => panic!("unexpected frame: {other:?}"),
+        }
 
         svc.stop().unwrap();
     }

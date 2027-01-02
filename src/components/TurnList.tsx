@@ -84,6 +84,29 @@ function MissingTurn({ threadId, seq }: { threadId: string; seq: number }) {
   );
 }
 
+const TurnListRow = React.memo(function TurnListRow({
+  threadId,
+  seq,
+  turn,
+  navigate,
+  renderTurn,
+  footer,
+}: {
+  threadId: string;
+  seq: number;
+  turn: TurnRecord | undefined;
+  navigate: boolean;
+  renderTurn: (turn: TurnRecord) => React.ReactNode;
+  footer: React.ReactNode;
+}) {
+  return (
+    <div className={navigate ? "conversation-column" : "arena-turn"}>
+      {turn ? renderTurn(turn) : <MissingTurn threadId={threadId} seq={seq} />}
+      {footer}
+    </div>
+  );
+});
+
 interface TurnListProps {
   threadId: string;
   turns: TurnRecord[];
@@ -529,12 +552,15 @@ export function TurnList({
 
   const item = useCallback((index: number) => {
     const seq = index + 1;
-    const turn = bySeq.get(seq);
     return (
-      <div className={navigate ? "conversation-column" : "arena-turn"}>
-        {turn ? renderTurn(turn) : <MissingTurn threadId={threadId} seq={seq} />}
-        {seq === count && footer}
-      </div>
+      <TurnListRow
+        threadId={threadId}
+        seq={seq}
+        turn={bySeq.get(seq)}
+        navigate={!!navigate}
+        renderTurn={renderTurn}
+        footer={seq === count ? footer : undefined}
+      />
     );
   }, [bySeq, count, footer, navigate, renderTurn, threadId]);
 

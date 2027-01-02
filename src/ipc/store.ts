@@ -13,7 +13,7 @@ export { createOllieStore } from './store/create.ts';
 const store = createOllieStore({ api: cmd, composerDrafts });
 if (import.meta.hot) import.meta.hot.dispose(() => store.dispose());
 export const storeActions = store.actions;
-export const { getState, subscribe, subscribeUi, subscribeThreadTurns, handleEngineEvent, pushToast, dismissToast, currentComposerDraft } = store;
+export const { getState, subscribe, subscribeUi, subscribeThreadTurns, subscribeForgetThreads, handleEngineEvent, pushToast, dismissToast, currentComposerDraft } = store;
 const EMPTY_THREAD_TURNS: TurnRecord[] = [];
 export function useStoreSelector<T>(selector: (s: OllieState) => T): T {
   return useSyncExternalStore(subscribeUi, () => selector(getState()), () => selector(getState()));

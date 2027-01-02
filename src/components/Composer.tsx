@@ -608,20 +608,22 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
       requestAnimationFrame(() => editorRef.current?.focus("end"));
       return;
     }
+    const before = draft.read();
     void cmd
       .getThreadDiffSummary(thread.threadId, null, undefined, { includeStats: true })
       .then((summary) => {
+        if (draft.read() !== before) return;
         const files = summary.files.slice(0, 12);
         const ref =
           files.length === 0
             ? "`git:diff (clean)`"
             : `\`git:diff\` (${summary.files.length} files, +${summary.totalAdditions}/-${summary.totalDeletions}: ${files.map((f) => f.path).join(", ")}${summary.files.length > files.length ? ", …" : ""})`;
         draft.setPrompt(spliceMention(basePrompt, snapshotMention, ref));
+        requestAnimationFrame(() => editorRef.current?.focus("end"));
       })
       .catch(() => {
+        if (draft.read() !== before) return;
         draft.setPrompt(spliceMention(basePrompt, snapshotMention, "`git:diff`"));
-      })
-      .finally(() => {
         requestAnimationFrame(() => editorRef.current?.focus("end"));
       });
   };

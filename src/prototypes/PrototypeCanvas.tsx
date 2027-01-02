@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle, AppWindow, ArrowUpRight, Check, ChevronDown, Code2, Columns2, Copy,
   Download, Folder, GitCompareArrows, History, ImageDown, Maximize2, Minimize2,
@@ -70,7 +70,7 @@ function useSource(item: PrototypeSummary | undefined, reset: number) {
   return state?.key === key ? state : undefined;
 }
 
-export function PrototypeCanvas({
+export const PrototypeCanvas = React.memo(function PrototypeCanvas({
   catalog,
   item,
   canEdit,
@@ -118,6 +118,7 @@ export function PrototypeCanvas({
   const [reset, setReset] = useState(0);
   const frame = useRef<FrameHandle>(null);
   const panel = useRef<HTMLElement>(null);
+  const dragWidthRef = useRef<number | null>(null);
   const switcherRef = useRef<HTMLDivElement>(null);
   const projectMenuRef = useRef<HTMLDivElement>(null);
 
@@ -214,10 +215,39 @@ export function PrototypeCanvas({
     return computeLineDiff(secondary.data.html, primary.data.html);
   }, [code, diffView, other, primary?.data, secondary?.data]);
 
+  const toTarget = useCallback((detail: PickedElement) => ({
+    item,
+    device,
+    selector: detail.selector,
+    ...(detail.role ? { role: detail.role } : {}),
+    ...(detail.classes ? { classes: detail.classes } : {}),
+    ...(detail.label ? { label: detail.label } : {}),
+  }), [item, device]);
+
+  const handlePick = useCallback((selector: string | null, detail?: PickedElement | null) => {
+    setPicking(false);
+    if (!selector || !canEdit) return;
+    select(toTarget(detail ?? { selector }));
+    setLarge(false);
+    requestAnimationFrame(() => document.querySelector<HTMLElement>(".composer-textarea")?.focus());
+  }, [canEdit, select, toTarget]);
+
+  const handlePickMulti = useCallback((pickedItems: PickedElement[], done: boolean) => {
+    if (!canEdit) return;
+    setTargets(pickedItems.map(toTarget));
+    if (done) {
+      setPicking(false);
+      setLarge(false);
+      requestAnimationFrame(() => document.querySelector<HTMLElement>(".composer-textarea")?.focus());
+    }
+  }, [canEdit, setTargets, toTarget]);
+
   if (!latest) return null;
 
+  const clampPercent = (value: number) => Math.max(32, Math.min(72, Math.round(value)));
+
   const resize = (value: number) => {
-    const next = Math.max(32, Math.min(72, Math.round(value)));
+    const next = clampPercent(value);
     setPercent(next);
     try { window.localStorage.setItem(WIDTH_STORAGE_KEY, String(next)); } catch { /* ignore */ }
   };
@@ -317,15 +347,6 @@ export function PrototypeCanvas({
     if (executionMode === "plan") setPlanHint(true);
     draftPrototype(item.threadId, implementationPrompt(zh, item, { cliAgent: !isBuiltin }));
   };
-
-  const toTarget = (detail: PickedElement) => ({
-    item,
-    device,
-    selector: detail.selector,
-    ...(detail.role ? { role: detail.role } : {}),
-    ...(detail.classes ? { classes: detail.classes } : {}),
-    ...(detail.label ? { label: detail.label } : {}),
-  });
 
   const compareValue = other ? `${other.prototypeId}:${other.version}` : "";
   const compareSelect = () => (
@@ -486,22 +507,8 @@ export function PrototypeCanvas({
               picking={!isOther && picking}
               selected={!isOther && targets.length > 0}
               onIssue={isOther ? undefined : setFrameIssue}
-              onPick={(selector, detail) => {
-                setPicking(false);
-                if (!selector || isOther || !canEdit) return;
-                select(toTarget(detail ?? { selector }));
-                setLarge(false);
-                requestAnimationFrame(() => document.querySelector<HTMLElement>(".composer-textarea")?.focus());
-              }}
-              onPickMulti={(pickedItems, done) => {
-                if (isOther || !canEdit) return;
-                setTargets(pickedItems.map(toTarget));
-                if (done) {
-                  setPicking(false);
-                  setLarge(false);
-                  requestAnimationFrame(() => document.querySelector<HTMLElement>(".composer-textarea")?.focus());
-                }
-              }}
+              onPick={isOther ? undefined : handlePick}
+              onPickMulti={isOther ? undefined : handlePickMulti}
             />}
         </div>
       </div>
@@ -527,11 +534,34 @@ export function PrototypeCanvas({
         e.preventDefault();
         resize(percent + (e.key === "ArrowLeft" ? 3 : -3));
       }}
-      onPointerDown={e => e.currentTarget.setPointerCapture(e.pointerId)}
+      onPointerDown={e => {
+        if (e.button !== 0 || !e.isPrimary) return;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        dragWidthRef.current = percent;
+      }}
       onPointerMove={e => {
-        if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
-        const rect = panel.current!.parentElement!.getBoundingClientRect();
-        resize((rect.right - e.clientX) / rect.width * 100);
+        if (!e.currentTarget.hasPointerCapture(e.pointerId) || !panel.current?.parentElement) return;
+        const rect = panel.current.parentElement.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const next = clampPercent((rect.right - e.clientX) / rect.width * 100);
+        dragWidthRef.current = next;
+        panel.current.style.width = `${next}%`;
+        e.currentTarget.setAttribute("aria-valuenow", String(next));
+      }}
+      onPointerUp={e => {
+        if (dragWidthRef.current === null) return;
+        const committed = dragWidthRef.current;
+        dragWidthRef.current = null;
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+        resize(committed);
+      }}
+      onPointerCancel={e => {
+        if (dragWidthRef.current === null) return;
+        dragWidthRef.current = null;
+        if (panel.current) panel.current.style.width = `${percent}%`;
+        e.currentTarget.setAttribute("aria-valuenow", String(percent));
       }}
     />
     <aside
@@ -890,4 +920,4 @@ export function PrototypeCanvas({
       </footer>
     </aside>
   </>;
-}
+});

@@ -12,31 +12,118 @@ use crate::{
 use ollie_browser::{BrowserConfig, BrowserManager, CdpClient};
 use ollie_core::AgentExecutionMode;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashSet;
 use std::io;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
-const SESSION_ENV: &str = "OLLIE_BROWSER_BRIDGE_SESSION";
+/// Environment variable carrying the capability token for [`BrowserBridge`].
+pub const BROWSER_BRIDGE_SESSION_ENV: &str = "OLLIE_BROWSER_BRIDGE_SESSION";
+
+/// Environment variable pointing to a `0600` credential file carrying the capability token for [`BrowserBridge`].
+pub const BROWSER_BRIDGE_TOKEN_FILE_ENV: &str = "OLLIE_BROWSER_BRIDGE_TOKEN_FILE";
 
 /// Environment variable carrying the per-mode capability token for [`ComputerBridge`].
 pub const COMPUTER_BRIDGE_SESSION_ENV: &str = "OLLIE_COMPUTER_BRIDGE_SESSION";
 
+/// Environment variable pointing to a `0600` credential file carrying the capability token for [`ComputerBridge`].
+pub const COMPUTER_BRIDGE_TOKEN_FILE_ENV: &str = "OLLIE_COMPUTER_BRIDGE_TOKEN_FILE";
+
 /// Environment variable carrying the capability token for [`PrototypeBridge`].
 pub const PROTOTYPE_BRIDGE_SESSION_ENV: &str = "OLLIE_PROTOTYPE_BRIDGE_SESSION";
 
+/// Environment variable pointing to a `0600` credential file carrying the capability token for [`PrototypeBridge`].
+pub const PROTOTYPE_BRIDGE_TOKEN_FILE_ENV: &str = "OLLIE_PROTOTYPE_BRIDGE_TOKEN_FILE";
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
+/// Maximum allowed length of a single newline-delimited JSON-RPC frame (64 MiB).
+pub const MAX_MCP_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ComputerHandshake {
     token: String,
     #[serde(default)]
     cwd: Option<String>,
+}
+
+/// Write a bridge authentication token to `path` with strict owner-only (`0600`) permissions on Unix.
+pub fn write_bridge_token_file(path: &Path, token: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(token.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, token.as_bytes())
+    }
+}
+
+fn read_bridge_token_from_file(path: &Path) -> io::Result<String> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Bridge token file must be a regular non-symlink file",
+        ));
+    }
+    if meta.len() as usize > MAX_HANDSHAKE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Bridge token file exceeds maximum size",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o077) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Bridge token file permissions must be restricted to owner (0600)",
+            ));
+        }
+    }
+    let raw = std::fs::read_to_string(path)?;
+    let token = raw.trim().to_string();
+    if token.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Bridge token file is empty",
+        ));
+    }
+    Ok(token)
+}
+
+fn read_bridge_token(
+    file_env: &str,
+    legacy_env: &str,
+    missing_msg: &'static str,
+) -> io::Result<String> {
+    if let Ok(path_str) = std::env::var(file_env) {
+        let trimmed = path_str.trim();
+        if !trimmed.is_empty() {
+            return read_bridge_token_from_file(Path::new(trimmed));
+        }
+    }
+    std::env::var(legacy_env)
+        .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, missing_msg))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -50,7 +137,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-async fn read_line_limited<R: AsyncBufRead + Unpin>(
+pub(crate) async fn read_line_limited<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
 ) -> io::Result<Option<String>> {
@@ -67,7 +154,7 @@ async fn read_line_limited<R: AsyncBufRead + Unpin>(
             if buf.len() + pos + 1 > max_bytes {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "Handshake line exceeds maximum size",
+                    format!("Line exceeds maximum size ({max_bytes} bytes)"),
                 ));
             }
             buf.extend_from_slice(&available[..=pos]);
@@ -78,14 +165,17 @@ async fn read_line_limited<R: AsyncBufRead + Unpin>(
         if buf.len() + len > max_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Handshake line exceeds maximum size",
+                format!("Line exceeds maximum size ({max_bytes} bytes)"),
             ));
         }
         buf.extend_from_slice(available);
         reader.consume(len);
     }
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
     let line = String::from_utf8(buf)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Handshake is not valid UTF-8"))?;
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Line is not valid UTF-8"))?;
     Ok(Some(line))
 }
 
@@ -169,8 +259,12 @@ impl BrowserBridge {
         &self.address
     }
 
+    pub fn session_token(&self) -> &str {
+        &self.session
+    }
+
     pub fn relay_env(&self) -> (String, String) {
-        (SESSION_ENV.into(), self.session.clone())
+        (BROWSER_BRIDGE_SESSION_ENV.into(), self.session.clone())
     }
 }
 
@@ -268,6 +362,10 @@ impl ComputerBridge {
         &self.address
     }
 
+    pub fn session_token(&self) -> &str {
+        &self.session
+    }
+
     pub fn relay_env(&self) -> (String, String) {
         (COMPUTER_BRIDGE_SESSION_ENV.into(), self.session.clone())
     }
@@ -362,6 +460,10 @@ impl PrototypeBridge {
         &self.address
     }
 
+    pub fn session_token(&self) -> &str {
+        &self.session
+    }
+
     pub fn relay_env(&self) -> (String, String) {
         (PROTOTYPE_BRIDGE_SESSION_ENV.into(), self.session.clone())
     }
@@ -372,7 +474,7 @@ async fn serve_browser(
     manager: BrowserManager,
     mode: AgentExecutionMode,
     expected: String,
-    mut stop: watch::Receiver<()>,
+    stop: watch::Receiver<()>,
 ) {
     // A local pipe name alone is insufficient. Each mode and selection gets
     // a separate short-lived capability, never a Chrome debugging credential.
@@ -385,24 +487,10 @@ async fn serve_browser(
     let mut registry = ToolRegistry::new();
     registry.register_suite(Box::new(BrowserToolSuite::new(manager.clone())));
     let server = StdioMcpServer::new("ollie-mcp", env!("CARGO_PKG_VERSION"), registry, mode);
-    let (reader, mut writer) = tokio::io::split(stream);
-    let mut requests = BufReader::new(reader).lines();
-    let serve_requests = async {
-        while let Some(request) = requests.next_line().await? {
-            if let Some(response) = server.handle_line(&request).await {
-                writer.write_all(&serde_json::to_vec(&response)?).await?;
-            }
-            // A blank line acknowledges notifications only on the private pipe.
-            writer.write_all(b"\n").await?;
-            writer.flush().await?;
-        }
-        Ok::<(), io::Error>(())
-    };
-    tokio::select! {
-        biased;
-        _ = stop.changed() => (),
-        _ = serve_requests => (),
-    }
+    let (reader, writer) = tokio::io::split(stream);
+    let _ = server
+        .serve_io_until(BufReader::new(reader), writer, stop)
+        .await;
     let _ = manager.close_browser().await;
 }
 
@@ -411,16 +499,20 @@ async fn serve_computer(
     factory: Arc<dyn Fn(Option<PathBuf>) -> ComputerToolSuite + Send + Sync>,
     mode: AgentExecutionMode,
     expected: String,
-    mut stop: watch::Receiver<()>,
+    stop: watch::Receiver<()>,
 ) {
-    let (reader, mut writer) = tokio::io::split(stream);
+    let (reader, writer) = tokio::io::split(stream);
     let mut buf_reader = BufReader::new(reader);
 
-    let handshake_line =
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_line_limited(&mut buf_reader, MAX_HANDSHAKE_BYTES)).await {
-            Ok(Ok(Some(line))) => line,
-            _ => return,
-        };
+    let handshake_line = match tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        read_line_limited(&mut buf_reader, MAX_HANDSHAKE_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(Some(line))) => line,
+        _ => return,
+    };
 
     let Ok(handshake) = serde_json::from_str::<ComputerHandshake>(handshake_line.trim()) else {
         return;
@@ -440,32 +532,16 @@ async fn serve_computer(
     registry.register_suite(Box::new(suite));
     let server = StdioMcpServer::new("ollie-mcp", env!("CARGO_PKG_VERSION"), registry, mode);
 
-    let mut requests = buf_reader.lines();
-    let serve_requests = async {
-        while let Some(request) = requests.next_line().await? {
-            if let Some(response) = server.handle_line(&request).await {
-                writer.write_all(&serde_json::to_vec(&response)?).await?;
-            }
-            // A blank line acknowledges notifications only on the private pipe.
-            writer.write_all(b"\n").await?;
-            writer.flush().await?;
-        }
-        Ok::<(), io::Error>(())
-    };
-    tokio::select! {
-        biased;
-        _ = stop.changed() => (),
-        _ = serve_requests => (),
-    }
+    let _ = server.serve_io_until(buf_reader, writer, stop).await;
 }
 
 async fn serve_prototype(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     factory: Arc<dyn Fn(Option<PathBuf>) -> PrototypeToolSuite + Send + Sync>,
     expected: String,
-    mut stop: watch::Receiver<()>,
+    stop: watch::Receiver<()>,
 ) {
-    let (reader, mut writer) = tokio::io::split(stream);
+    let (reader, writer) = tokio::io::split(stream);
     let mut buf_reader = BufReader::new(reader);
 
     let handshake_line = match tokio::time::timeout(
@@ -503,22 +579,7 @@ async fn serve_prototype(
         AgentExecutionMode::Supervised,
     );
 
-    let mut requests = buf_reader.lines();
-    let serve_requests = async {
-        while let Some(request) = requests.next_line().await? {
-            if let Some(response) = server.handle_line(&request).await {
-                writer.write_all(&serde_json::to_vec(&response)?).await?;
-            }
-            writer.write_all(b"\n").await?;
-            writer.flush().await?;
-        }
-        Ok::<(), io::Error>(())
-    };
-    tokio::select! {
-        biased;
-        _ = stop.changed() => (),
-        _ = serve_requests => (),
-    }
+    let _ = server.serve_io_until(buf_reader, writer, stop).await;
 }
 
 #[cfg(unix)]
@@ -552,42 +613,107 @@ pub(crate) async fn connect(
     ))
 }
 
-async fn relay_stdio_lines(
-    reader: impl AsyncRead + Unpin,
-    mut writer: impl AsyncWrite + Unpin,
-) -> io::Result<()> {
-    let mut replies = BufReader::new(reader).lines();
-    let mut requests = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
-    // Wait for each response before accepting EOF, including on Windows where
-    // named pipes do not support half-closing the stdin direction.
-    loop {
-        let request = tokio::select! {
-            _ = replies.next_line() => break, // session disconnected
-            line = requests.next_line() => line?,
-        };
-        let Some(request) = request else { break };
-        if request.trim().is_empty() {
-            continue;
+async fn relay_stream_lines<SI, SO, PR, PW>(
+    stdin: SI,
+    mut stdout: SO,
+    pipe_reader: PR,
+    mut pipe_writer: PW,
+) -> io::Result<()>
+where
+    SI: AsyncRead + Unpin,
+    SO: AsyncWrite + Unpin,
+    PR: AsyncRead + Unpin,
+    PW: AsyncWrite + Unpin,
+{
+    let pending_ids = Arc::new(StdMutex::new(HashSet::<String>::new()));
+    let pending_notify = Arc::new(Notify::new());
+
+    let pending_for_in = Arc::clone(&pending_ids);
+    let notify_for_in = Arc::clone(&pending_notify);
+    let stdin_to_pipe = async move {
+        let mut requests = BufReader::new(stdin);
+        while let Some(request) = read_line_limited(&mut requests, MAX_MCP_LINE_BYTES).await? {
+            let trimmed = request.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(method) = obj.get("method").and_then(Value::as_str) {
+                    if method == "notifications/cancelled" {
+                        if let Some(cancel_id) = obj.get("params").and_then(|p| p.get("requestId"))
+                        {
+                            if let Ok(key) = serde_json::to_string(cancel_id) {
+                                pending_for_in.lock().unwrap().remove(&key);
+                                notify_for_in.notify_waiters();
+                            }
+                        }
+                    } else if let Some(id) = obj.get("id") {
+                        if let Ok(key) = serde_json::to_string(id) {
+                            pending_for_in.lock().unwrap().insert(key);
+                        }
+                    }
+                }
+            }
+            pipe_writer.write_all(trimmed.as_bytes()).await?;
+            pipe_writer.write_all(b"\n").await?;
+            pipe_writer.flush().await?;
         }
-        writer.write_all(request.as_bytes()).await?;
-        writer.write_all(b"\n").await?;
-        writer.flush().await?;
-        let Some(reply) = replies.next_line().await? else {
-            break;
-        };
-        if !reply.is_empty() {
-            stdout.write_all(reply.as_bytes()).await?;
+        // Gracefully signal EOF on Unix sockets; on Windows named pipes (no half-close)
+        // keep waiting until all tracked in-flight responses have been forwarded.
+        let _ = pipe_writer.shutdown().await;
+        loop {
+            let notified = notify_for_in.notified();
+            if pending_for_in.lock().unwrap().is_empty() {
+                break;
+            }
+            notified.await;
+        }
+        Ok::<(), io::Error>(())
+    };
+
+    let pending_for_out = Arc::clone(&pending_ids);
+    let notify_for_out = Arc::clone(&pending_notify);
+    let pipe_to_stdout = async move {
+        let mut replies = BufReader::new(pipe_reader);
+        while let Some(reply) = read_line_limited(&mut replies, MAX_MCP_LINE_BYTES).await? {
+            let trimmed = reply.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            stdout.write_all(trimmed.as_bytes()).await?;
             stdout.write_all(b"\n").await?;
             stdout.flush().await?;
+            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(id) = obj.get("id") {
+                    if let Ok(key) = serde_json::to_string(id) {
+                        pending_for_out.lock().unwrap().remove(&key);
+                        notify_for_out.notify_waiters();
+                    }
+                }
+            }
         }
+        Ok::<(), io::Error>(())
+    };
+
+    tokio::select! {
+        res = stdin_to_pipe => res,
+        res = pipe_to_stdout => res,
     }
-    Ok(())
+}
+
+async fn relay_stdio_lines(
+    reader: impl AsyncRead + Unpin,
+    writer: impl AsyncWrite + Unpin,
+) -> io::Result<()> {
+    relay_stream_lines(tokio::io::stdin(), tokio::io::stdout(), reader, writer).await
 }
 
 async fn relay_browser(address: &str) -> io::Result<()> {
-    let session = std::env::var(SESSION_ENV)
-        .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "Missing browser session"))?;
+    let session = read_bridge_token(
+        BROWSER_BRIDGE_TOKEN_FILE_ENV,
+        BROWSER_BRIDGE_SESSION_ENV,
+        "Missing browser session",
+    )?;
     let (reader, mut writer) = tokio::io::split(connect(address).await?);
     writer.write_all(session.as_bytes()).await?;
     writer.flush().await?;
@@ -597,6 +723,7 @@ async fn relay_browser(address: &str) -> io::Result<()> {
 async fn relay_computer(address: &str) -> io::Result<()> {
     relay_cwd_handshake(
         address,
+        COMPUTER_BRIDGE_TOKEN_FILE_ENV,
         COMPUTER_BRIDGE_SESSION_ENV,
         "Missing computer bridge session",
     )
@@ -606,6 +733,7 @@ async fn relay_computer(address: &str) -> io::Result<()> {
 async fn relay_prototype(address: &str) -> io::Result<()> {
     relay_cwd_handshake(
         address,
+        PROTOTYPE_BRIDGE_TOKEN_FILE_ENV,
         PROTOTYPE_BRIDGE_SESSION_ENV,
         "Missing prototype bridge session",
     )
@@ -614,11 +742,11 @@ async fn relay_prototype(address: &str) -> io::Result<()> {
 
 async fn relay_cwd_handshake(
     address: &str,
-    env_var: &str,
+    file_env_var: &str,
+    legacy_env_var: &str,
     missing_msg: &'static str,
 ) -> io::Result<()> {
-    let token =
-        std::env::var(env_var).map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, missing_msg))?;
+    let token = read_bridge_token(file_env_var, legacy_env_var, missing_msg)?;
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
@@ -1008,5 +1136,102 @@ mod tests {
                 &[Some(PathBuf::from("/Users/test/repo"))]
             );
         }
+    }
+
+    #[test]
+    fn bridge_token_file_enforces_0600_permissions_and_rejects_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let token_path = tmp.path().join("bridge.token");
+        write_bridge_token_file(&token_path, "mcp_secret_token").unwrap();
+        assert_eq!(
+            read_bridge_token_from_file(&token_path).unwrap(),
+            "mcp_secret_token"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // World-readable token file must be rejected
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(read_bridge_token_from_file(&token_path).is_err());
+
+            // Restore 0600 and ensure symlinks are rejected
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let link_path = tmp.path().join("bridge.link");
+            std::os::unix::fs::symlink(&token_path, &link_path).unwrap();
+            assert!(read_bridge_token_from_file(&link_path).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_stream_lines_forwards_ping_concurrently_without_lockstep_blocking() {
+        let (mut client_stdin_w, relay_stdin_r) = tokio::io::duplex(64 * 1024);
+        let (relay_stdout_w, client_stdout_r) = tokio::io::duplex(64 * 1024);
+        let (relay_pipe_w, server_pipe_r) = tokio::io::duplex(64 * 1024);
+        let (mut server_pipe_w, relay_pipe_r) = tokio::io::duplex(64 * 1024);
+
+        let relay = tokio::spawn(async move {
+            relay_stream_lines(relay_stdin_r, relay_stdout_w, relay_pipe_r, relay_pipe_w)
+                .await
+                .unwrap();
+        });
+
+        let server = tokio::spawn(async move {
+            let mut lines = BufReader::new(server_pipe_r);
+            // Receive slow tool call id=1 but do NOT reply yet
+            let first = read_line_limited(&mut lines, MAX_MCP_LINE_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(first.contains("\"id\":1"));
+            // Receive ping id=2 WHILE id=1 is still unanswered -> must arrive promptly!
+            let second = tokio::time::timeout(
+                Duration::from_secs(2),
+                read_line_limited(&mut lines, MAX_MCP_LINE_BYTES),
+            )
+            .await
+            .expect("relay must forward ping without waiting for previous reply")
+            .unwrap()
+            .unwrap();
+            assert!(second.contains("\"id\":2"));
+            // Reply to ping first, then slow call
+            server_pipe_w
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n")
+                .await
+                .unwrap();
+            server_pipe_w
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n")
+                .await
+                .unwrap();
+            server_pipe_w.flush().await.unwrap();
+        });
+
+        client_stdin_w
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}\n")
+            .await
+            .unwrap();
+        client_stdin_w
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        client_stdin_w.shutdown().await.unwrap();
+        drop(client_stdin_w);
+
+        let mut out_lines = BufReader::new(client_stdout_r).lines();
+        let r1: Value = serde_json::from_str(&out_lines.next_line().await.unwrap().unwrap()).unwrap();
+        let r2: Value = serde_json::from_str(&out_lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r1["id"], 2);
+        assert_eq!(r2["id"], 1);
+
+        server.await.unwrap();
+        relay.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_line_limited_rejects_oversized_frames() {
+        let data = format!("{}\n", "a".repeat(256));
+        let mut cursor = BufReader::new(data.as_bytes());
+        let err = read_line_limited(&mut cursor, 128).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

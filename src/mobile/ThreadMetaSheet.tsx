@@ -154,7 +154,9 @@ export const ThreadMetaSheet: React.FC<ThreadMetaSheetProps> = ({
             onSubmit={(e) => {
               e.preventDefault();
               if (titleChanged && canWrite && !anyBusy) {
-                void onRename(thread.threadId, trimmed).then(onClose);
+                void onRename(thread.threadId, trimmed)
+                  .then(onClose)
+                  .catch(() => {});
               }
             }}
           >
@@ -186,7 +188,11 @@ export const ThreadMetaSheet: React.FC<ThreadMetaSheetProps> = ({
               type="button"
               className="om-option-row"
               disabled={!canWrite || anyBusy}
-              onClick={() => void onTogglePin(thread.threadId, !thread.pinned).then(onClose)}
+              onClick={() =>
+                void onTogglePin(thread.threadId, !thread.pinned)
+                  .then(onClose)
+                  .catch(() => {})
+              }
             >
               <div className="om-option-copy">
                 <span className="om-option-name">
@@ -206,7 +212,9 @@ export const ThreadMetaSheet: React.FC<ThreadMetaSheetProps> = ({
               className="om-option-row"
               disabled={!canWrite || anyBusy || (!thread.archived && isRunning)}
               onClick={() =>
-                void onToggleArchive(thread.threadId, !thread.archived).then(onClose)
+                void onToggleArchive(thread.threadId, !thread.archived)
+                  .then(onClose)
+                  .catch(() => {})
               }
             >
               <div className="om-option-copy">

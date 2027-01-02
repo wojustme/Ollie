@@ -114,6 +114,7 @@ export function createOllieStore(dependencies: StoreDependencies = {}) {
   return {
     getState: kernel.getState, subscribe: kernel.subscribe, subscribeUi: kernel.subscribeUi,
     subscribeThreadTurns: kernel.subscribeThreadTurns,
+    subscribeForgetThreads: threads.subscribeForgetThreads,
     actions, handleEngineEvent: (event: Parameters<typeof events.handleEngineEvent>[0]) => {
       if (!kernel.isDisposed()) events.handleEngineEvent(event);
     },
@@ -122,6 +123,7 @@ export function createOllieStore(dependencies: StoreDependencies = {}) {
       bootstrap.dispose();
       stream.dispose();
       history.dispose();
+      threads.dispose();
       notifications.dispose();
     },
     pushToast: notifications.pushToast, dismissToast: notifications.dismissToast,

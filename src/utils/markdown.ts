@@ -42,6 +42,16 @@ function createConfiguredMarked(copyLabel: string, expandLabel: string) {
         const inner = this.parser.parseInline(token.tokens);
         return `<a href="${escapeHtml(safeHref)}" target="_blank" rel="noreferrer">${inner}</a>`;
       },
+      image(token: Tokens.Image) {
+        const href = (token.href ?? "").trim();
+        const alt = (token.text ?? "").trim();
+        if (/^https?:\/\//i.test(href)) {
+          const label = alt || href;
+          const titleAttr = token.title ? ` title="${escapeHtml(token.title)}"` : "";
+          return `<a href="${escapeHtml(href)}"${titleAttr} target="_blank" rel="noreferrer">${escapeHtml(label)}</a>`;
+        }
+        return `<span>${escapeHtml(alt || "[image]")}</span>`;
+      },
       html(token: Tokens.HTML | Tokens.Tag) {
         return escapeHtml(token.text);
       },
@@ -116,11 +126,73 @@ export interface MarkdownStream {
   tail: string;
 }
 
+export interface MarkdownStreamOptions {
+  /** Caller guarantees monotonic append within the same streaming turn; uses O(1) bounded prefix verification. */
+  appendOnly?: boolean;
+}
+
+const EXACT_PREFIX_LIMIT = 4096;
+const BOUNDARY_SAMPLE_LEN = 64;
+const INTERIOR_SAMPLE_LEN = 16;
+
+function isStreamPrefix(
+  previous: MarkdownStream,
+  source: string,
+  appendOnly: boolean
+): boolean {
+  const prevSource = previous.source;
+  const prevLen = prevSource.length;
+  if (source.length < prevLen) return false;
+  if (prevLen === 0) return true;
+  if (!appendOnly && prevLen <= EXACT_PREFIX_LIMIT) {
+    return source.startsWith(prevSource);
+  }
+  if (prevLen <= BOUNDARY_SAMPLE_LEN * 2) {
+    return source.startsWith(prevSource);
+  }
+  // O(1) bounded verification: check head, tail, active tail boundary, and interior anchors.
+  if (
+    source.slice(0, BOUNDARY_SAMPLE_LEN) !==
+      prevSource.slice(0, BOUNDARY_SAMPLE_LEN) ||
+    source.slice(prevLen - BOUNDARY_SAMPLE_LEN, prevLen) !==
+      prevSource.slice(prevLen - BOUNDARY_SAMPLE_LEN, prevLen)
+  ) {
+    return false;
+  }
+  const activeTailStart = prevLen - previous.tail.length;
+  if (
+    activeTailStart >= BOUNDARY_SAMPLE_LEN &&
+    activeTailStart + INTERIOR_SAMPLE_LEN <= prevLen - BOUNDARY_SAMPLE_LEN &&
+    source.slice(activeTailStart, activeTailStart + INTERIOR_SAMPLE_LEN) !==
+      prevSource.slice(activeTailStart, activeTailStart + INTERIOR_SAMPLE_LEN)
+  ) {
+    return false;
+  }
+  for (let k = 1; k <= 4; k++) {
+    const pos = Math.floor((prevLen * k) / 5);
+    if (
+      source.slice(pos, pos + INTERIOR_SAMPLE_LEN) !==
+      prevSource.slice(pos, pos + INTERIOR_SAMPLE_LEN)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Only inspect new complete lines. Preserve blank lines inside fenced code,
 // and leave the last partial block mutable. The final render always parses the
 // complete document to resolve cross-block lists and link references.
-export function updateMarkdownStream(previous: MarkdownStream | null, source: string): MarkdownStream {
-  const prior = previous && source.startsWith(previous.source) ? previous : null;
+export function updateMarkdownStream(
+  previous: MarkdownStream | null,
+  source: string,
+  options?: MarkdownStreamOptions
+): MarkdownStream {
+  if (previous && source === previous.source) return previous;
+  const prior =
+    previous && isStreamPrefix(previous, source, Boolean(options?.appendOnly))
+      ? previous
+      : null;
   // Keep the completed prefix stable across tail updates. Each snapshot may
   // still be in use by React, so copy only on the first new block.
   let blocks: string[] | undefined;

@@ -195,6 +195,27 @@ pub fn run() {
             app.manage(commands::terminal::TerminalState::default());
             app.manage(commands::tasks::TaskRunner::default());
             app.manage(bridge);
+
+            // Wire Desktop workbench lifecycle guard into LAN Remote Control thread deletion (M19).
+            let app_for_rc = app_handle.clone();
+            let engine_for_rc = Arc::clone(&engine);
+            remote_control.set_thread_delete_guard(Arc::new(move |thread_id, keep_workspaces| {
+                let app_handle = app_for_rc.clone();
+                let engine = Arc::clone(&engine_for_rc);
+                Box::pin(async move {
+                    let terminal = app_handle.state::<commands::terminal::TerminalState>();
+                    let tasks = app_handle.state::<commands::tasks::TaskRunner>();
+                    commands::threads::delete_thread_guarded(
+                        &terminal,
+                        &tasks,
+                        &engine,
+                        &thread_id,
+                        keep_workspaces,
+                    )
+                    .await
+                })
+            }));
+
             app.manage(remote_control);
             app.manage(engine.clone());
             engine.start_computer_use();
@@ -434,6 +455,18 @@ pub fn run() {
                     let state = exit_state.clone();
                     let code = code.unwrap_or(0);
                     tauri::async_runtime::spawn(async move {
+                        let remote_was_listening = if let Some(remote) =
+                            app.try_state::<Arc<ollie_control::RemoteControlService>>()
+                        {
+                            let was_listening =
+                                remote.status().map(|s| s.listening).unwrap_or(false);
+                            // Stop LAN listener & disconnect mobile clients BEFORE engine shutdown
+                            // without overwriting persisted `settings.enabled`.
+                            let _ = remote.shutdown();
+                            was_listening
+                        } else {
+                            false
+                        };
                         if let Some(tasks) = app.try_state::<commands::tasks::TaskRunner>() {
                             tasks.shutdown();
                         }
@@ -448,6 +481,13 @@ pub fn run() {
                                     message: format!("退出已暂停，请重试保存后再退出。 / Quit deferred; retry saving before quitting. {error}"),
                                     meta: None,
                                 });
+                                if remote_was_listening {
+                                    if let Some(remote) =
+                                        app.try_state::<Arc<ollie_control::RemoteControlService>>()
+                                    {
+                                        let _ = remote.start_from_settings().await;
+                                    }
+                                }
                                 tray::show_main_window(&app);
                                 state.store(0, Ordering::SeqCst);
                                 return;
@@ -466,7 +506,7 @@ pub fn run() {
             if let Some(remote) =
                 app_handle.try_state::<Arc<ollie_control::RemoteControlService>>()
             {
-                let _ = remote.stop();
+                let _ = remote.shutdown();
             }
             if let Some(terminals) = app_handle.try_state::<commands::terminal::TerminalState>() {
                 terminals.shutdown();

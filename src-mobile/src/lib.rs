@@ -128,31 +128,125 @@ struct PersistedMobileKey {
     public_key_b64: String,
 }
 
-fn load_or_create_mobile_keypair(app: &tauri::App) -> StaticKeypair {
-    if let Ok(dir) = app.path().app_local_data_dir() {
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("mobile_noise_identity.json");
-        if let Ok(raw) = std::fs::read_to_string(&path) {
+fn harden_sensitive_file(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            eprintln!(
+                "warn: failed to set 0600 permissions on {}: {err}",
+                path.display()
+            );
+        }
+    }
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    {
+        // Best-effort Apple backup exclusion (`com.apple.metadata:com_apple_backup_excludeItem`)
+        // using Darwin's standard libSystem `setxattr` so private key / pinned host material
+        // is excluded from iCloud / Time Machine backups without extra native crates.
+        use std::ffi::{c_char, c_int, c_void, CString};
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn setxattr(
+                path: *const c_char,
+                name: *const c_char,
+                value: *const c_void,
+                size: usize,
+                position: u32,
+                options: c_int,
+            ) -> c_int;
+        }
+        // Binary plist encoding of NSString `"com.apple.backupd"`.
+        const EXCLUDE_PLIST: &[u8] = b"bplist00_\x10\x11com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c";
+        if let (Ok(c_path), Ok(c_name)) = (
+            CString::new(path.as_os_str().as_bytes()),
+            CString::new("com.apple.metadata:com_apple_backup_excludeItem"),
+        ) {
+            // SAFETY: both pointers are valid NUL-terminated C strings and EXCLUDE_PLIST is valid for its length.
+            let rc = unsafe {
+                setxattr(
+                    c_path.as_ptr(),
+                    c_name.as_ptr(),
+                    EXCLUDE_PLIST.as_ptr().cast::<c_void>(),
+                    EXCLUDE_PLIST.len(),
+                    0,
+                    0,
+                )
+            };
+            if rc != 0 {
+                eprintln!(
+                    "warn: failed to mark {} excluded from backup (os error {})",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+    }
+}
+
+fn write_sensitive_file_atomic(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing parent directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("ollie"),
+        uuid::Uuid::new_v4()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp_path, path)?;
+    harden_sensitive_file(path);
+    Ok(())
+}
+
+fn load_or_create_mobile_keypair_at(path: &std::path::Path) -> StaticKeypair {
+    if path.is_file() {
+        harden_sensitive_file(path);
+        if let Ok(raw) = std::fs::read_to_string(path) {
             if let Ok(saved) = serde_json::from_str::<PersistedMobileKey>(&raw) {
-                if let Ok(kp) = StaticKeypair::from_b64(&saved.private_key_b64, &saved.public_key_b64) {
+                if let Ok(kp) =
+                    StaticKeypair::from_b64(&saved.private_key_b64, &saved.public_key_b64)
+                {
                     return kp;
                 }
             }
         }
-        let kp = StaticKeypair::generate().expect("failed to generate mobile Noise IK identity");
-        let saved = PersistedMobileKey {
-            private_key_b64: kp.private_key_b64(),
-            public_key_b64: kp.public_key_b64(),
-        };
-        if let Ok(json) = serde_json::to_string(&saved) {
-            let _ = std::fs::write(&path, json);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            }
+    }
+    let kp = StaticKeypair::generate().expect("failed to generate mobile Noise IK identity");
+    let saved = PersistedMobileKey {
+        private_key_b64: kp.private_key_b64(),
+        public_key_b64: kp.public_key_b64(),
+    };
+    if let Ok(json) = serde_json::to_vec(&saved) {
+        if let Err(err) = write_sensitive_file_atomic(path, &json) {
+            eprintln!(
+                "warn: failed to persist mobile Noise IK identity at {}: {err}",
+                path.display()
+            );
         }
-        return kp;
+    }
+    kp
+}
+
+fn load_or_create_mobile_keypair(app: &tauri::App) -> StaticKeypair {
+    if let Ok(dir) = app.path().app_local_data_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("mobile_noise_identity.json");
+        return load_or_create_mobile_keypair_at(&path);
     }
     StaticKeypair::generate().expect("failed to generate mobile Noise IK identity")
 }
@@ -164,6 +258,9 @@ fn pinned_host_path(app: &tauri::App) -> Option<PathBuf> {
 }
 
 fn load_pinned_host(path: &PathBuf) -> Option<PinnedHostTarget> {
+    if path.is_file() {
+        harden_sensitive_file(path);
+    }
     let raw = std::fs::read_to_string(path).ok()?;
     let saved: PinnedHostTarget = serde_json::from_str(&raw).ok()?;
     if saved.endpoints.is_empty() {
@@ -175,12 +272,12 @@ fn load_pinned_host(path: &PathBuf) -> Option<PinnedHostTarget> {
 fn save_or_clear_pinned_host(path: &PathBuf, target: Option<PinnedHostTarget>) {
     match target {
         Some(saved) => {
-            if let Ok(json) = serde_json::to_string(&saved) {
-                let _ = std::fs::write(path, json);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            if let Ok(json) = serde_json::to_vec(&saved) {
+                if let Err(err) = write_sensitive_file_atomic(path, &json) {
+                    eprintln!(
+                        "warn: failed to persist pinned host at {}: {err}",
+                        path.display()
+                    );
                 }
             }
         }

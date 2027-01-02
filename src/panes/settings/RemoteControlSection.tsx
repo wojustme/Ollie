@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Battery,
   BatteryCharging,
@@ -96,32 +96,82 @@ export const RemoteControlSection: React.FC = () => {
   const [confirmScope, setConfirmScope] = useState<DeviceScope>(DEFAULT_SCOPE);
   const [confirmCaps, setConfirmCaps] = useState<DeviceCapabilities>(DEFAULT_CAPABILITIES);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const mountedRef = useRef(true);
+  const seqRef = useRef(0);
+  const pollErrorShownRef = useRef(false);
 
   const loadStatus = useCallback(async (manual = false) => {
+    const seq = ++seqRef.current;
     if (manual) setRefreshing(true);
     try {
       const next = await cmd.getRemoteControlStatus();
+      if (!mountedRef.current || seq !== seqRef.current) return;
+      pollErrorShownRef.current = false;
       setStatus(next);
     } catch (err) {
-      pushToast(String(err), "error");
+      if (!mountedRef.current || seq !== seqRef.current) return;
+      if (manual || !pollErrorShownRef.current) {
+        pollErrorShownRef.current = true;
+        pushToast(String(err), "error");
+      }
     } finally {
-      if (manual) setRefreshing(false);
+      if (manual && mountedRef.current) setRefreshing(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadStatus();
-    const timer = window.setInterval(() => {
+    mountedRef.current = true;
+    let timer: number | null = null;
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const start = () => {
+      if (timer !== null || document.hidden) return;
       void loadStatus();
-    }, 3000);
-    return () => window.clearInterval(timer);
+      timer = window.setInterval(() => {
+        if (!document.hidden) void loadStatus();
+      }, 3000);
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+    start();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      mountedRef.current = false;
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [loadStatus]);
 
   useEffect(() => {
     if (!status?.activeInvite) return;
-    setNowMs(Date.now());
-    const tick = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(tick);
+    let tick: number | null = null;
+    const stop = () => {
+      if (tick !== null) {
+        window.clearInterval(tick);
+        tick = null;
+      }
+    };
+    const start = () => {
+      if (tick !== null || document.hidden) return;
+      setNowMs(Date.now());
+      tick = window.setInterval(() => setNowMs(Date.now()), 1000);
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+    start();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [status?.activeInvite?.inviteId]);
 
   const inviteQr = useMemo(() => {
@@ -148,100 +198,117 @@ export const RemoteControlSection: React.FC = () => {
   };
 
   const toggleEnabled = async (enabled: boolean) => {
+    const seq = ++seqRef.current;
     setBusy(true);
     try {
       const next = await cmd.setRemoteControlEnabled(enabled);
-      setStatus(next);
+      if (mountedRef.current && seq === seqRef.current) {
+        pollErrorShownRef.current = false;
+        setStatus(next);
+      }
     } catch (err) {
-      pushToast(String(err), "error");
+      if (mountedRef.current) pushToast(String(err), "error");
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const updatePolicy = async (patch: Partial<RemoteControlStatus["settings"]>) => {
     if (!status) return;
+    const seq = ++seqRef.current;
     setBusy(true);
     try {
       const next = await cmd.updateRemoteControlSettings({
         ...status.settings,
         ...patch,
       });
-      setStatus(next);
+      if (mountedRef.current && seq === seqRef.current) {
+        pollErrorShownRef.current = false;
+        setStatus(next);
+      }
     } catch (err) {
-      pushToast(String(err), "error");
+      if (mountedRef.current) pushToast(String(err), "error");
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const createInvite = async () => {
+    ++seqRef.current;
     setBusy(true);
     try {
       await cmd.createRemotePairingInvite();
       await loadStatus();
     } catch (err) {
-      pushToast(String(err), "error");
+      if (mountedRef.current) pushToast(String(err), "error");
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const cancelInvite = async () => {
+    ++seqRef.current;
     setBusy(true);
     try {
       await cmd.cancelRemotePairingInvite();
       await loadStatus();
     } catch (err) {
-      pushToast(String(err), "error");
+      if (mountedRef.current) pushToast(String(err), "error");
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const handleConfirmPairing = async (req: PendingPairingRequest) => {
+    ++seqRef.current;
     setBusy(true);
     try {
       await cmd.confirmRemotePairing(req.requestId, confirmScope, confirmCaps);
-      pushToast(
-        isZh
-          ? `已绑定手机「${req.displayName}」`
-          : `Paired mobile device "${req.displayName}"`,
-        "info"
-      );
+      if (mountedRef.current) {
+        pushToast(
+          isZh
+            ? `已绑定手机「${req.displayName}」`
+            : `Paired mobile device "${req.displayName}"`,
+          "info"
+        );
+      }
       await loadStatus();
     } catch (err) {
-      pushToast(String(err), "error");
+      if (mountedRef.current) pushToast(String(err), "error");
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const handleRejectPairing = async (requestId: string) => {
+    ++seqRef.current;
     setBusy(true);
     try {
       await cmd.rejectRemotePairing(requestId);
       await loadStatus();
     } catch (err) {
-      pushToast(String(err), "error");
+      if (mountedRef.current) pushToast(String(err), "error");
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const handleRevoke = async (deviceId: string, name: string) => {
+    ++seqRef.current;
     setBusy(true);
     try {
       await cmd.revokeRemoteDevice(deviceId);
-      pushToast(
-        isZh ? `已撤销「${name}」的局域网访问权限` : `Revoked "${name}"`,
-        "info"
-      );
+      if (mountedRef.current) {
+        pushToast(
+          isZh ? `已撤销「${name}」的局域网访问权限` : `Revoked "${name}"`,
+          "info"
+        );
+      }
       await loadStatus();
     } catch (err) {
-      pushToast(String(err), "error");
+      if (mountedRef.current) pushToast(String(err), "error");
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 

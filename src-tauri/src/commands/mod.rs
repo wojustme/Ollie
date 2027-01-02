@@ -26,9 +26,9 @@ pub(crate) fn err_to_ipc(err: OllieError) -> IpcError {
 
 // A process cannot start between checking whether a checkout is idle and
 // removing its files or thread. Unrelated launches share the read lock.
-pub(super) static WORKBENCH_LIFECYCLE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+pub(crate) static WORKBENCH_LIFECYCLE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
-fn ensure_workbench_idle(
+pub(crate) fn ensure_workbench_idle(
     terminal: &terminal::TerminalState,
     tasks: &tasks::TaskRunner,
     project_id: Option<&str>,

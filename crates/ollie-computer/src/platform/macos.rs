@@ -536,6 +536,44 @@ where
     out
 }
 
+/// Returns `true` only when `s` looks like a reverse-DNS macOS bundle identifier
+/// (e.g., `com.apple.Safari`, `com.electron.lark`), avoiding misclassifying app names
+/// containing version dots or `.app` suffixes (e.g., `Blender 4.2`, `Safari.app`, `App.2.0`).
+fn is_reverse_dns_bundle_id(s: &str) -> bool {
+    if s.is_empty()
+        || s.chars().any(char::is_whitespace)
+        || s.to_ascii_lowercase().ends_with(".app")
+    {
+        return false;
+    }
+    let segments: Vec<&str> = s.split('.').collect();
+    if segments.len() < 2 {
+        return false;
+    }
+    if !segments.iter().all(|seg| {
+        !seg.is_empty()
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    }) {
+        return false;
+    }
+    let first = segments[0];
+    if !first.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        || first.chars().all(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    // Reject version-like names where every segment after the first is purely numeric (e.g. "App.2.0").
+    if segments[1..]
+        .iter()
+        .all(|seg| seg.chars().all(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    true
+}
+
 fn select_frontmost_window(windows: &[WindowInfo]) -> Option<WindowInfo> {
     windows
         .iter()
@@ -661,7 +699,7 @@ impl PlatformBackend for MacosBackend {
             ));
         }
         let mut cmd = std::process::Command::new("/usr/bin/open");
-        if trimmed.contains('.') {
+        if is_reverse_dns_bundle_id(trimmed) {
             cmd.arg("-b").arg(trimmed);
         } else {
             cmd.arg("-a").arg(trimmed);
@@ -2589,5 +2627,42 @@ mod tests {
         let dense_visible = &dense_nodes[..200];
         assert!(dense_visible.iter().any(|n| n.role == "textarea"));
         assert!(dense_visible.iter().any(|n| n.title == "发送"));
+    }
+
+    #[test]
+    fn reverse_dns_bundle_id_classifier_distinguishes_app_names_and_bundle_ids() {
+        for bundle in [
+            "com.apple.Safari",
+            "com.electron.lark",
+            "com.bytedance.lark",
+            "com.1password.1password",
+            "dev.warp.Warp-Stable",
+            "io.mpv",
+            "org.mozilla.firefox",
+        ] {
+            assert!(
+                is_reverse_dns_bundle_id(bundle),
+                "expected '{bundle}' to be classified as a bundle ID"
+            );
+        }
+
+        for app_name in [
+            "Safari",
+            "Safari.app",
+            "Google Chrome.app",
+            "Blender 4.2",
+            "Python 3.11",
+            "App.2.0",
+            "4.2",
+            "123.abc",
+            "com..empty",
+            "飞书",
+            "com.apple.Safari ",
+        ] {
+            assert!(
+                !is_reverse_dns_bundle_id(app_name),
+                "expected '{app_name}' NOT to be classified as a bundle ID"
+            );
+        }
     }
 }

@@ -11,6 +11,7 @@ import type {
   CreateThreadInput,
   ProjectRecord,
   ThreadRecord,
+  TurnRecord,
   UpdateProjectInput,
   UpdateThreadInput
 } from "../types";
@@ -18,7 +19,15 @@ import type { StoreContext } from './ports';
 import { errorMessage, isDraftThreadId, upsertById } from './shared';
 
 /** Per-store threads state and effects; no import of the public store singleton. */
-export function createThreads(ctx: Pick<StoreContext, "actions" | "api" | "composerDrafts" | "forgetProjectDraft" | "forgetQueueDrag" | "forgetViewedThread" | "getDraftConfig" | "invalidateDiffCount" | "invalidateTurnPages" | "pushToast" | "resolveNewAgent" | "setState" | "state" | "syncProjectDraftSettings" | "touchThread">) {
+export function createThreads(ctx: Pick<StoreContext, "actions" | "api" | "composerDrafts" | "discardOtherTurnDeltas" | "forgetProjectDraft" | "forgetQueueDrag" | "forgetViewedThread" | "getDraftConfig" | "invalidateDiffCount" | "invalidateTurnPages" | "pushToast" | "resolveNewAgent" | "setState" | "state" | "syncProjectDraftSettings" | "touchThread">) {
+  const forgetListeners = new Set<(ids: ReadonlySet<string>) => void>();
+
+  function subscribeForgetThreads(listener: (ids: ReadonlySet<string>) => void) {
+    forgetListeners.add(listener);
+    return () => {
+      forgetListeners.delete(listener);
+    };
+  }
   function applyThreadUpdate(thread: ThreadRecord, fromReply = false) {
     if (ctx.state.turnSaveFailures[thread.threadId]) thread = { ...thread, status: "error" };
     ctx.setState((prev) => {
@@ -40,6 +49,7 @@ export function createThreads(ctx: Pick<StoreContext, "actions" | "api" | "compo
   function forgetThreads(ids: Set<string>) {
     if (!ids.size) return;
     for (const id of ids) {
+      ctx.discardOtherTurnDeltas(id, "");
       ctx.composerDrafts.discard(id);
       ctx.forgetQueueDrag(id);
       ctx.forgetViewedThread(id);
@@ -56,7 +66,23 @@ export function createThreads(ctx: Pick<StoreContext, "actions" | "api" | "compo
       const diffStatsByThread = { ...prev.diffStatsByThread };
       const threadComputerScopes = { ...prev.threadComputerScopes };
       const turnSaveFailures = { ...prev.turnSaveFailures };
+      const trajectoryVersionByThread = { ...prev.trajectoryVersionByThread };
+      const prototypeRevisionByThread = { ...prev.prototypeRevisionByThread };
+      let liveTrajectoryByTurn = prev.liveTrajectoryByTurn;
+      let liveCloned = false;
       for (const id of ids) {
+        const droppedTurns = prev.turnsByThread[id];
+        if (droppedTurns) {
+          for (const turn of droppedTurns) {
+            if (turn.turnId in liveTrajectoryByTurn) {
+              if (!liveCloned) {
+                liveTrajectoryByTurn = { ...liveTrajectoryByTurn };
+                liveCloned = true;
+              }
+              delete liveTrajectoryByTurn[turn.turnId];
+            }
+          }
+        }
         delete turnsByThread[id];
         delete preparingThreads[id];
         delete messageQueues[id];
@@ -65,7 +91,15 @@ export function createThreads(ctx: Pick<StoreContext, "actions" | "api" | "compo
         delete diffStatsByThread[id];
         delete threadComputerScopes[id];
         delete turnSaveFailures[id];
+        delete trajectoryVersionByThread[id];
+        delete prototypeRevisionByThread[id];
       }
+      const pendingApprovals = prev.pendingApprovals.some((a) => ids.has(a.threadId))
+        ? prev.pendingApprovals.filter((a) => !ids.has(a.threadId))
+        : prev.pendingApprovals;
+      const pendingQuestions = prev.pendingQuestions.some((q) => ids.has(q.threadId))
+        ? prev.pendingQuestions.filter((q) => !ids.has(q.threadId))
+        : prev.pendingQuestions;
       const nextActiveId =
         prev.activeThreadId && ids.has(prev.activeThreadId)
           ? threads.find((thread) => !thread.archived)?.threadId ?? null
@@ -79,11 +113,19 @@ export function createThreads(ctx: Pick<StoreContext, "actions" | "api" | "compo
           : prev.activeTab;
       return {
         ...prev, threads, turnsByThread, preparingThreads, messageQueues, loadedTurnThreads, diffCountByThread, diffStatsByThread,
-        threadComputerScopes, turnSaveFailures,
+        threadComputerScopes, turnSaveFailures, liveTrajectoryByTurn, trajectoryVersionByThread, prototypeRevisionByThread,
+        pendingApprovals, pendingQuestions,
         activeThreadId: nextActiveId,
         activeTab: nextTab,
       };
     });
+    for (const listener of forgetListeners) {
+      try {
+        listener(ids);
+      } catch {
+        // Ignore cleanup listener errors so thread deletion completes.
+      }
+    }
   }
 
   async function prepareRecovery(threadId: string) {
@@ -191,7 +233,8 @@ export function createThreads(ctx: Pick<StoreContext, "actions" | "api" | "compo
   }
 
   return {
-    applyThreadUpdate, threadUpdates, forgetThreads,
+    applyThreadUpdate, threadUpdates, forgetThreads, subscribeForgetThreads,
+    dispose() { forgetListeners.clear(); },
     actions: {
       async createProject(input: CreateProjectInput): Promise<ProjectRecord | null> {
         try {
@@ -521,13 +564,31 @@ export function createThreads(ctx: Pick<StoreContext, "actions" | "api" | "compo
           const threadDraft = ctx.composerDrafts.forThread(threadId);
           const activeReEdit = threadDraft.read().reEdit;
           if (activeReEdit && activeReEdit.turnSeq > target.seq) threadDraft.cancelReEdit();
-          ctx.setState((prev) => ({
-            ...prev,
-            turnsByThread: {
-              ...prev.turnsByThread,
-              [threadId]: (prev.turnsByThread[threadId] ?? []).filter((t) => t.seq <= target.seq),
-            },
-          }));
+          ctx.setState((prev) => {
+            const existing = prev.turnsByThread[threadId] ?? [];
+            const kept: TurnRecord[] = [];
+            let liveTrajectoryByTurn = prev.liveTrajectoryByTurn;
+            let liveCloned = false;
+            for (const turn of existing) {
+              if (turn.seq <= target.seq) {
+                kept.push(turn);
+              } else if (turn.turnId in liveTrajectoryByTurn) {
+                if (!liveCloned) {
+                  liveTrajectoryByTurn = { ...liveTrajectoryByTurn };
+                  liveCloned = true;
+                }
+                delete liveTrajectoryByTurn[turn.turnId];
+              }
+            }
+            return {
+              ...prev,
+              turnsByThread: {
+                ...prev.turnsByThread,
+                [threadId]: kept,
+              },
+              liveTrajectoryByTurn,
+            };
+          });
           await ctx.actions.loadTurns(threadId, true);
         }
         if (ctx.state.activeThreadId === threadId) ctx.actions.setDiffTurnSeq(null);

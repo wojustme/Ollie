@@ -95,15 +95,7 @@ pub async fn collect_page_snapshot(
     let snapshot_id = Uuid::new_v4();
     let expression = build_dom_collector_js(limit, snapshot_id);
     let eval_res = client
-        .send(
-            "Runtime.evaluate",
-            json!({
-                "expression": expression,
-                "returnByValue": true,
-                "awaitPromise": false,
-            }),
-            Some(session_id),
-        )
+        .evaluate_in_isolated_world(session_id, &expression, false, false)
         .await?;
 
     if let Some(exc) = eval_res.get("exceptionDetails") {

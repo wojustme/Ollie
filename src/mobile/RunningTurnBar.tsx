@@ -104,6 +104,8 @@ export const RunningTurnBar: React.FC<RunningTurnBarProps> = ({
     try {
       await onSteer(threadId, draft.turnId, parsed.note);
       setDraft(null);
+    } catch {
+      // Parent notifies errors; keep steering draft open without unhandled rejection.
     } finally {
       setSteering(false);
     }
@@ -157,6 +159,8 @@ export const RunningTurnBar: React.FC<RunningTurnBarProps> = ({
                 setTogglingPause(true);
                 try {
                   await onSetOlliePaused(threadId, turnId, !paused);
+                } catch {
+                  // Parent notifies errors; avoid unhandled rejection.
                 } finally {
                   setTogglingPause(false);
                 }
@@ -181,6 +185,8 @@ export const RunningTurnBar: React.FC<RunningTurnBarProps> = ({
                 try {
                   await onCancel(threadId, turnId);
                   setConfirmStop(false);
+                } catch {
+                  // Parent notifies errors; avoid unhandled rejection.
                 } finally {
                   setStopping(false);
                 }

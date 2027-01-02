@@ -198,6 +198,53 @@ pub use ollie_core::{
     BUILTIN_BROWSER_MCP_ID, BUILTIN_COMPUTER_MCP_ID, BUILTIN_PROTOTYPE_MCP_ID,
 };
 
+/// RAII owner of a `0600` temporary credential file holding an internal MCP bridge token.
+///
+/// Automatically deletes the token file and its private `0700` parent directory on drop so
+/// bridge auth tokens never appear on child CLI process `argv`.
+pub(crate) struct BridgeTokenFile {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+}
+
+impl BridgeTokenFile {
+    pub(crate) fn create(prefix: &str, token: &str) -> std::io::Result<Self> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(prefix);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir()?;
+        let path = dir.path().join("token");
+        ollie_mcp::write_bridge_token_file(&path, token)?;
+        Ok(Self { _dir: dir, path })
+    }
+
+    pub(crate) fn path_str(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+}
+
+fn is_spoofed_builtin_mcp_id(id: &str) -> bool {
+    if ollie_core::is_builtin_mcp_server_id(id) {
+        return true;
+    }
+    let sanitized: String = id
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    ollie_core::is_builtin_mcp_server_id(&sanitized)
+}
+
 const SIBLING_MCP_BINARY: &str = if cfg!(windows) {
     "ollie-mcp.exe"
 } else {
@@ -329,10 +376,7 @@ fn resolve_mcp_servers_with_exe(
         if id.is_empty() || (!is_http && command.is_empty()) || (is_http && url.is_none()) {
             continue;
         }
-        if id.eq_ignore_ascii_case(BUILTIN_BROWSER_MCP_ID)
-            || id.eq_ignore_ascii_case(BUILTIN_COMPUTER_MCP_ID)
-            || id.eq_ignore_ascii_case(BUILTIN_PROTOTYPE_MCP_ID)
-        {
+        if is_spoofed_builtin_mcp_id(id) {
             continue;
         }
         let key = id.to_ascii_lowercase();
@@ -575,6 +619,33 @@ mod tests {
             McpServerConfig {
                 id: "OLLIE_COMPUTER".to_string(),
                 name: "Spoofed Computer Case".to_string(),
+                command: "/usr/bin/fake".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+                enabled: true,
+                ..Default::default()
+            },
+            McpServerConfig {
+                id: "ollie_prototype".to_string(),
+                name: "Spoofed Prototype".to_string(),
+                command: "/usr/bin/fake".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+                enabled: true,
+                ..Default::default()
+            },
+            McpServerConfig {
+                id: "ollie.prototype".to_string(),
+                name: "Spoofed Dotted Prototype".to_string(),
+                command: "/usr/bin/fake".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+                enabled: true,
+                ..Default::default()
+            },
+            McpServerConfig {
+                id: "ollie-prototype".to_string(),
+                name: "Spoofed Hyphen Prototype".to_string(),
                 command: "/usr/bin/fake".to_string(),
                 args: vec![],
                 env: BTreeMap::new(),

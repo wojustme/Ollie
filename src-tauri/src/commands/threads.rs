@@ -39,6 +39,29 @@ pub async fn update_thread(
         .map_err(err_to_ipc)
 }
 
+/// Shared guarded thread deletion used by both Desktop IPC and Mobile LAN Remote Control
+/// so active desktop terminals and workbench tasks are always respected.
+pub(crate) async fn delete_thread_guarded(
+    terminal: &super::terminal::TerminalState,
+    tasks: &super::tasks::TaskRunner,
+    engine: &Arc<OllieEngine>,
+    thread_id: &str,
+    keep_workspaces: bool,
+) -> ollie_core::OllieResult<()> {
+    let _guard = super::WORKBENCH_LIFECYCLE.write().await;
+    if terminal.busy(None, Some(thread_id)) || tasks.busy(None, Some(thread_id)) {
+        return Err(ollie_core::OllieError::InvalidInput(
+            "请先关闭工作台中的终端并停止运行中的任务。 / Close active terminals and stop workbench tasks before deleting.".into(),
+        ));
+    }
+    engine
+        .delete_thread_checked(thread_id, keep_workspaces)
+        .await?;
+    terminal.forget_scope(None, Some(thread_id));
+    tasks.forget_scope(None, Some(thread_id));
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn delete_thread(
     terminal: State<'_, super::terminal::TerminalState>,
@@ -47,15 +70,9 @@ pub async fn delete_thread(
     thread_id: String,
     keep_workspaces: bool,
 ) -> Result<(), IpcError> {
-    let _guard = super::WORKBENCH_LIFECYCLE.write().await;
-    super::ensure_workbench_idle(&terminal, &tasks, None, Some(&thread_id))?;
-    engine
-        .delete_thread_checked(&thread_id, keep_workspaces)
+    delete_thread_guarded(&terminal, &tasks, &engine, &thread_id, keep_workspaces)
         .await
-        .map_err(err_to_ipc)?;
-    terminal.forget_scope(None, Some(&thread_id));
-    tasks.forget_scope(None, Some(&thread_id));
-    Ok(())
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]

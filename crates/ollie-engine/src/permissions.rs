@@ -16,6 +16,7 @@ pub(super) struct EnginePermissionGate {
     grant: Arc<Mutex<TurnGrant>>,
     builtin: bool,
     prototype_only: bool,
+    prototype_mcp_enabled: bool,
 }
 
 impl EnginePermissionGate {
@@ -26,6 +27,7 @@ impl EnginePermissionGate {
             grant: Arc::default(),
             builtin: false,
             prototype_only: false,
+            prototype_mcp_enabled: false,
         }
     }
 
@@ -33,9 +35,11 @@ impl EnginePermissionGate {
         engine: Arc<OllieEngine>,
         execution_mode: AgentExecutionMode,
         prototype_only: bool,
+        prototype_mcp_enabled: bool,
     ) -> Self {
         Self {
             prototype_only,
+            prototype_mcp_enabled,
             ..Self::new(engine, execution_mode)
         }
     }
@@ -81,8 +85,12 @@ impl EnginePermissionGate {
         (web || mode != AgentExecutionMode::Plan).then_some(mode)
     }
 
-    fn automatic_decision(&self, prompt: &ApprovalPrompt, tool: bool) -> Option<ApprovalDecision> {
-        let mode = self.prompt_mode(prompt);
+    fn automatic_decision_with_mode(
+        &self,
+        prompt: &ApprovalPrompt,
+        tool: bool,
+        mode: Option<AgentExecutionMode>,
+    ) -> Option<ApprovalDecision> {
         if self.builtin {
             let Some(mode) = mode else {
                 return Some(ApprovalDecision::Deny);
@@ -129,7 +137,10 @@ impl PermissionGate for EnginePermissionGate {
     }
 
     async fn request_approval(&self, prompt: ApprovalPrompt) -> ApprovalDecision {
-        if !self.builtin && ollie_agents::protocol::is_prototype_mcp_prompt(&prompt) {
+        if !self.builtin
+            && self.prototype_mcp_enabled
+            && ollie_agents::protocol::is_prototype_mcp_prompt(&prompt)
+        {
             return if can_allow_once(&prompt.options) {
                 ApprovalDecision::Allow
             } else {
@@ -155,45 +166,91 @@ impl PermissionGate for EnginePermissionGate {
     }
 }
 
+struct ApprovalCleanupGuard {
+    engine: Arc<OllieEngine>,
+    approval_id: String,
+    thread_id: String,
+    armed: bool,
+}
+
+impl Drop for ApprovalCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let removed = self
+            .engine
+            .pending_approvals
+            .lock()
+            .remove(&self.approval_id);
+        if removed.is_some() {
+            if let Ok(approval) = self.engine.store.resolve_approval(
+                &self.approval_id,
+                ApprovalDecision::Deny,
+                Some("cancelled"),
+            ) {
+                self.engine.emit(EngineEvent::ApprovalResolved { approval });
+            }
+            self.engine
+                .restore_running_status_if_no_pending_gates(&self.thread_id);
+            self.engine.refresh_tray();
+        }
+    }
+}
+
 impl EnginePermissionGate {
     async fn decide(&self, prompt: ApprovalPrompt, tool: bool) -> ApprovalDecision {
-        let (tx, rx) = oneshot::channel();
-        {
-            // Check the grant and register the request under the same lock as
-            // resolution. A concurrent scope change cannot miss a new sibling.
-            let mut pending = self.engine.pending_approvals.lock();
-            if let Some(decision) = self.automatic_decision(&prompt, tool) {
-                return decision;
-            }
-            let approval_id = new_id("appr");
-            let mut approval = ApprovalRequest {
-                short_code: build_short_code(&approval_id),
-                approval_id: approval_id.clone(),
-                thread_id: prompt.thread_id.clone(),
-                turn_id: prompt.turn_id.clone(),
-                agent_id: prompt.agent_id.clone(),
-                tool_name: prompt.tool_name.clone(),
-                risk_level: prompt.risk_level,
-                target_summary: prompt.target_summary.clone(),
-                detail: if self.builtin {
-                    serde_json::json!({"ollieAction":prompt.detail["ollieAction"]})
-                } else {
-                    prompt.detail.clone()
-                },
-                status: ApprovalStatus::Pending,
-                created_at: now_rfc3339(),
-                decided_at: None,
-            };
+        let mut mode = self.prompt_mode(&prompt);
+        if let Some(decision) = self.automatic_decision_with_mode(&prompt, tool, mode) {
+            return decision;
+        }
 
-            if let Err(err) = self.engine.store.insert_approval(&approval) {
-                warn!(error = %err, "failed to persist approval request; failing closed (Deny)");
-                return ApprovalDecision::Deny;
+        let approval_id = new_id("appr");
+        let mut approval = ApprovalRequest {
+            short_code: build_short_code(&approval_id),
+            approval_id: approval_id.clone(),
+            thread_id: prompt.thread_id.clone(),
+            turn_id: prompt.turn_id.clone(),
+            agent_id: prompt.agent_id.clone(),
+            tool_name: prompt.tool_name.clone(),
+            risk_level: prompt.risk_level,
+            target_summary: prompt.target_summary.clone(),
+            detail: if self.builtin {
+                serde_json::json!({"ollieAction":prompt.detail["ollieAction"]})
+            } else {
+                prompt.detail.clone()
+            },
+            status: ApprovalStatus::Pending,
+            created_at: now_rfc3339(),
+            decided_at: None,
+        };
+
+        if let Err(err) = self.engine.store.insert_approval(&approval) {
+            warn!(error = %err, "failed to persist approval request; failing closed (Deny)");
+            return ApprovalDecision::Deny;
+        }
+        if self.builtin {
+            approval.detail.clone_from(&prompt.detail);
+        }
+
+        let (tx, rx) = oneshot::channel();
+        // Check the grant and register the request under the same lock as
+        // resolution so a concurrent scope change cannot miss a new sibling,
+        // while keeping SQLite and event emission strictly outside the lock.
+        let mut rechecked_full_access = false;
+        let auto_decision = loop {
+            let mut pending = self.engine.pending_approvals.lock();
+            if !rechecked_full_access && *self.grant.lock() == TurnGrant::FullAccess {
+                drop(pending);
+                mode = self.prompt_mode(&prompt);
+                rechecked_full_access = true;
+                continue;
             }
-            if self.builtin {
-                approval.detail.clone_from(&prompt.detail);
+            if let Some(decision) = self.automatic_decision_with_mode(&prompt, tool, mode) {
+                break Some(decision);
             }
             pending.insert(
-                approval_id,
+                approval_id.clone(),
                 PendingApprovalEntry {
                     preview: self.builtin.then(|| approval.detail.clone()),
                     options: prompt.options.clone(),
@@ -204,6 +261,25 @@ impl EnginePermissionGate {
                     tx,
                 },
             );
+            break None;
+        };
+
+        if let Some(decision) = auto_decision {
+            let _ = self
+                .engine
+                .store
+                .resolve_approval(&approval_id, decision, Some("auto"));
+            return decision;
+        }
+
+        let mut cleanup = ApprovalCleanupGuard {
+            engine: Arc::clone(&self.engine),
+            approval_id: approval_id.clone(),
+            thread_id: prompt.thread_id.clone(),
+            armed: true,
+        };
+
+        if self.engine.pending_approvals.lock().contains_key(&approval_id) {
             if let Ok(thread) = self.engine.store.update_thread_runtime_state(
                 &prompt.thread_id,
                 ThreadRuntimeUpdate {
@@ -213,9 +289,9 @@ impl EnginePermissionGate {
             ) {
                 self.engine.emit(EngineEvent::ThreadUpdated { thread });
             }
-            self.engine
-                .emit(EngineEvent::ApprovalRequested { approval });
         }
+        self.engine
+            .emit(EngineEvent::ApprovalRequested { approval });
         self.engine.refresh_tray();
         self.engine.bridge.notify(
             "Ollie — Approval Required",
@@ -226,39 +302,55 @@ impl EnginePermissionGate {
         );
 
         let decision = rx.await.unwrap_or(ApprovalDecision::Deny);
+        cleanup.armed = false;
 
         // Restore thread status back to Running if the turn is still active
-        // and no other approvals remain pending for this thread.
-        let has_remaining_approvals = self
-            .engine
-            .pending_approvals
-            .lock()
-            .values()
-            .any(|entry| entry.thread_id == prompt.thread_id);
-        if !has_remaining_approvals
-            && self
-                .engine
-                .running_turns
-                .lock()
-                .contains_key(&prompt.thread_id)
-        {
-            if let Ok(updated_thread) = self.engine.store.update_thread_runtime_state(
-                &prompt.thread_id,
-                ThreadRuntimeUpdate {
-                    status: Some(ThreadStatus::Running),
-                    ..Default::default()
-                },
-            ) {
-                self.engine.emit(EngineEvent::ThreadUpdated {
-                    thread: updated_thread,
-                });
-            }
-        }
+        // and no other approvals or questions remain pending for this thread.
+        self.engine
+            .restore_running_status_if_no_pending_gates(&prompt.thread_id);
         self.engine.refresh_tray();
         if self.builtin && self.prompt_mode(&prompt).is_none() {
             return ApprovalDecision::Deny;
         }
         decision
+    }
+}
+
+struct QuestionCleanupGuard {
+    engine: Arc<OllieEngine>,
+    question: QuestionRequest,
+    armed: bool,
+}
+
+impl Drop for QuestionCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (removed, has_other_questions) = {
+            let mut pending = self.engine.pending_questions.lock();
+            let removed = pending.remove(&self.question.question_id).is_some();
+            let has_other = pending
+                .values()
+                .any(|entry| entry.thread_id == self.question.thread_id);
+            (removed, has_other)
+        };
+        if removed {
+            if !has_other_questions {
+                let _ = self
+                    .engine
+                    .store
+                    .cancel_pending_for_thread(&self.question.thread_id);
+            }
+            let mut cancelled = self.question.clone();
+            cancelled.status = QuestionStatus::Cancelled;
+            cancelled.answered_at = Some(now_rfc3339());
+            self.engine
+                .emit(EngineEvent::QuestionResolved { question: cancelled });
+            self.engine
+                .restore_running_status_if_no_pending_gates(&self.question.thread_id);
+            self.engine.refresh_tray();
+        }
     }
 }
 
@@ -299,16 +391,24 @@ impl QuestionGate for EngineQuestionGate {
             },
         );
 
-        if let Ok(updated_thread) = self.engine.store.update_thread_runtime_state(
-            &prompt.thread_id,
-            ThreadRuntimeUpdate {
-                status: Some(ThreadStatus::AwaitingQuestion),
-                ..Default::default()
-            },
-        ) {
-            self.engine.emit(EngineEvent::ThreadUpdated {
-                thread: updated_thread,
-            });
+        let mut cleanup = QuestionCleanupGuard {
+            engine: Arc::clone(&self.engine),
+            question: question.clone(),
+            armed: true,
+        };
+
+        if self.engine.pending_questions.lock().contains_key(&question_id) {
+            if let Ok(updated_thread) = self.engine.store.update_thread_runtime_state(
+                &prompt.thread_id,
+                ThreadRuntimeUpdate {
+                    status: Some(ThreadStatus::AwaitingQuestion),
+                    ..Default::default()
+                },
+            ) {
+                self.engine.emit(EngineEvent::ThreadUpdated {
+                    thread: updated_thread,
+                });
+            }
         }
 
         self.engine.emit(EngineEvent::QuestionRequested {
@@ -320,27 +420,261 @@ impl QuestionGate for EngineQuestionGate {
             .notify("Ollie — Agent Question", &question.prompt);
 
         let answer = rx.await.ok().flatten();
+        cleanup.armed = false;
 
-        if self
-            .engine
-            .running_turns
-            .lock()
-            .contains_key(&prompt.thread_id)
-        {
-            if let Ok(updated_thread) = self.engine.store.update_thread_runtime_state(
-                &prompt.thread_id,
-                ThreadRuntimeUpdate {
-                    status: Some(ThreadStatus::Running),
-                    ..Default::default()
-                },
-            ) {
-                self.engine.emit(EngineEvent::ThreadUpdated {
-                    thread: updated_thread,
-                });
-            }
-        }
+        self.engine
+            .restore_running_status_if_no_pending_gates(&prompt.thread_id);
         self.engine.refresh_tray();
         answer
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::make_test_engine;
+    use ollie_core::{CreateThreadInput, RiskLevel};
+
+    fn insert_test_turn(engine: &OllieEngine, thread_id: &str, turn_id: &str) {
+        engine
+            .store
+            .create_turn(&TurnRecord {
+                review_of_seq: None,
+                handoff_from_agent_id: None,
+                turn_id: turn_id.into(),
+                thread_id: thread_id.into(),
+                seq: 1,
+                agent_id: "codex".into(),
+                model_id: None,
+                requested_model_id: None,
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: AgentExecutionMode::Supervised,
+                prompt: "test".into(),
+                attachments: vec![],
+                steering_notes: vec![],
+                assistant_text: String::new(),
+                reasoning_text: String::new(),
+                tool_calls: vec![],
+                plan_items: vec![],
+                status: TurnStatus::Running,
+                error_message: None,
+                pre_snapshot_ref: None,
+                post_snapshot_ref: None,
+                footprint: None,
+                usage: None,
+                context_mode: ollie_core::ContextExecutionMode::ReplayFolded,
+                started_at: now_rfc3339(),
+                completed_at: None,
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropped_approval_and_question_futures_cleanup_state_and_restore_thread_status() {
+        let (_tmp, engine, _bridge) = make_test_engine();
+        let thread = engine
+            .create_thread(CreateThreadInput {
+                execution_mode: Some(AgentExecutionMode::Supervised),
+                ..Default::default()
+            })
+            .unwrap();
+        insert_test_turn(&engine, &thread.thread_id, "turn_drop");
+        engine
+            .running_turns
+            .lock()
+            .insert(thread.thread_id.clone(), "turn_drop".into());
+
+        let gate = EnginePermissionGate::new(Arc::clone(&engine), AgentExecutionMode::Supervised);
+        let appr_prompt = ApprovalPrompt {
+            thread_id: thread.thread_id.clone(),
+            turn_id: "turn_drop".into(),
+            agent_id: "codex".into(),
+            tool_name: "Edit".into(),
+            risk_level: RiskLevel::Medium,
+            target_summary: "a.rs".into(),
+            detail: serde_json::json!({}),
+            options: vec![],
+        };
+        {
+            let fut = gate.request_approval(appr_prompt);
+            tokio::pin!(fut);
+            tokio::select! {
+                biased;
+                _ = &mut fut => panic!("approval must block"),
+                _ = tokio::task::yield_now() => {}
+            }
+            assert_eq!(engine.pending_approvals.lock().len(), 1);
+            // Dropping `fut` here simulates cancellation mid-select!
+        }
+        assert!(engine.pending_approvals.lock().is_empty());
+        assert!(engine
+            .store
+            .list_pending_approvals(Some(&thread.thread_id))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            engine.store.get_thread(&thread.thread_id).unwrap().status,
+            ThreadStatus::Running
+        );
+
+        let q_gate = EngineQuestionGate {
+            engine: Arc::clone(&engine),
+        };
+        let q_prompt = QuestionPrompt {
+            thread_id: thread.thread_id.clone(),
+            turn_id: "turn_drop".into(),
+            agent_id: "codex".into(),
+            prompt: "Proceed?".into(),
+            options: vec![],
+            allow_multiple: false,
+            allow_free_text: true,
+            detail: serde_json::json!({}),
+        };
+        {
+            let fut = q_gate.ask_question(q_prompt);
+            tokio::pin!(fut);
+            tokio::select! {
+                biased;
+                _ = &mut fut => panic!("question must block"),
+                _ = tokio::task::yield_now() => {}
+            }
+            assert_eq!(engine.pending_questions.lock().len(), 1);
+            // Dropping `fut` cleans up SQLite + in-memory map
+        }
+        assert!(engine.pending_questions.lock().is_empty());
+        assert!(engine
+            .store
+            .list_pending_questions(Some(&thread.thread_id))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            engine.store.get_thread(&thread.thread_id).unwrap().status,
+            ThreadStatus::Running
+        );
+    }
+
+    #[tokio::test]
+    async fn finishing_approval_does_not_flip_thread_to_running_while_question_still_pending() {
+        let (_tmp, engine, _bridge) = make_test_engine();
+        let thread = engine
+            .create_thread(CreateThreadInput {
+                execution_mode: Some(AgentExecutionMode::Supervised),
+                ..Default::default()
+            })
+            .unwrap();
+        insert_test_turn(&engine, &thread.thread_id, "turn_both");
+        engine
+            .running_turns
+            .lock()
+            .insert(thread.thread_id.clone(), "turn_both".into());
+
+        let q_gate = EngineQuestionGate {
+            engine: Arc::clone(&engine),
+        };
+        let q_fut = q_gate.ask_question(QuestionPrompt {
+            thread_id: thread.thread_id.clone(),
+            turn_id: "turn_both".into(),
+            agent_id: "codex".into(),
+            prompt: "Choose".into(),
+            options: vec![],
+            allow_multiple: false,
+            allow_free_text: true,
+            detail: serde_json::json!({}),
+        });
+        tokio::pin!(q_fut);
+        tokio::select! {
+            biased;
+            _ = &mut q_fut => panic!("question must wait"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        let a_gate = EnginePermissionGate::new(Arc::clone(&engine), AgentExecutionMode::Supervised);
+        let a_fut = a_gate.request_approval(ApprovalPrompt {
+            thread_id: thread.thread_id.clone(),
+            turn_id: "turn_both".into(),
+            agent_id: "codex".into(),
+            tool_name: "Edit".into(),
+            risk_level: RiskLevel::Medium,
+            target_summary: "b.rs".into(),
+            detail: serde_json::json!({}),
+            options: vec![],
+        });
+        tokio::pin!(a_fut);
+        tokio::select! {
+            biased;
+            _ = &mut a_fut => panic!("approval must wait"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        let appr_id = engine
+            .store
+            .list_pending_approvals(Some(&thread.thread_id))
+            .unwrap()[0]
+            .approval_id
+            .clone();
+        engine
+            .resolve_approval(&appr_id, ApprovalDecision::Allow, None)
+            .unwrap();
+        assert_eq!(a_fut.await, ApprovalDecision::Allow);
+
+        // Because the question is STILL pending, thread status must remain AwaitingQuestion (NOT Running)!
+        assert_eq!(
+            engine.store.get_thread(&thread.thread_id).unwrap().status,
+            ThreadStatus::AwaitingQuestion
+        );
+
+        let q_id = engine
+            .store
+            .list_pending_questions(Some(&thread.thread_id))
+            .unwrap()[0]
+            .question_id
+            .clone();
+        engine.answer_question(&q_id, "yes".into()).unwrap();
+        assert_eq!(q_fut.await.as_deref(), Some("yes"));
+        assert_eq!(
+            engine.store.get_thread(&thread.thread_id).unwrap().status,
+            ThreadStatus::Running
+        );
+    }
+
+    #[test]
+    fn answer_question_rejects_closed_channel_without_committing_to_sqlite() {
+        let (_tmp, engine, _bridge) = make_test_engine();
+        let thread = engine.create_thread(CreateThreadInput::default()).unwrap();
+        insert_test_turn(&engine, &thread.thread_id, "turn_1");
+        let q = QuestionRequest {
+            question_id: "q_closed".into(),
+            thread_id: thread.thread_id.clone(),
+            turn_id: "turn_1".into(),
+            agent_id: "codex".into(),
+            prompt: "Stale?".into(),
+            options: vec![],
+            allow_multiple: false,
+            allow_free_text: true,
+            status: QuestionStatus::Pending,
+            answer: None,
+            created_at: now_rfc3339(),
+            answered_at: None,
+        };
+        engine.store.insert_question(&q).unwrap();
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        engine.pending_questions.lock().insert(
+            "q_closed".into(),
+            PendingQuestionEntry {
+                thread_id: thread.thread_id.clone(),
+                tx,
+            },
+        );
+        let err = engine.answer_question("q_closed", "late".into()).unwrap_err();
+        assert!(matches!(err, OllieError::InvalidInput(_)));
+        // SQLite row MUST still be Pending (not prematurely committed as Answered)
+        let pending = engine
+            .store
+            .list_pending_questions(Some(&thread.thread_id))
+            .unwrap();
+        assert_eq!(pending.len(), 1);
     }
 }
 

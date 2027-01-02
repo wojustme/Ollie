@@ -370,7 +370,7 @@ fn claude_arg_builder_and_permission_mode_mapping() {
         },
     ];
 
-    let args = build_claude_spawn_args(&claude.command, Some("sess-abc"), &req, true);
+    let args = build_claude_spawn_args(&claude.command, Some("sess-abc"), &req, true, None);
     assert!(args.contains(&"--include-partial-messages".to_string()));
     assert!(args.windows(2).any(|w| w == ["--input-format", "stream-json"]));
     assert!(args.windows(2).any(|w| w == ["--resume", "sess-abc"]));

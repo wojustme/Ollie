@@ -13,8 +13,10 @@ pub mod server;
 pub mod suites;
 
 pub use bridge::{
-    BrowserBridge, ComputerBridge, PrototypeBridge, COMPUTER_BRIDGE_SESSION_ENV,
-    PROTOTYPE_BRIDGE_SESSION_ENV,
+    write_bridge_token_file, BrowserBridge, ComputerBridge, PrototypeBridge,
+    BROWSER_BRIDGE_SESSION_ENV, BROWSER_BRIDGE_TOKEN_FILE_ENV, COMPUTER_BRIDGE_SESSION_ENV,
+    COMPUTER_BRIDGE_TOKEN_FILE_ENV, MAX_MCP_LINE_BYTES, PROTOTYPE_BRIDGE_SESSION_ENV,
+    PROTOTYPE_BRIDGE_TOKEN_FILE_ENV,
 };
 pub use cli::{build_registry, parse_stdio_args, run_stdio_from_args, StdioCliOptions};
 pub use protocol::{

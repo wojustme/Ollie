@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tracing::{debug, trace, warn};
 
@@ -20,6 +20,8 @@ const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONSOLE_MESSAGES_PER_SESSION: usize = 200;
 const MAX_TRACKED_CONSOLE_SESSIONS: usize = 64;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+const WS_OUTGOING_CHANNEL_CAPACITY: usize = 128;
+pub(crate) const OLLIE_AUTOMATION_WORLD: &str = "ollie_automation";
 
 /// A captured browser console log, warning, error, or uncaught exception.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,34 +44,52 @@ pub struct CdpEvent {
     pub params: Value,
 }
 
+enum WsOutMsg {
+    Text(String, oneshot::Sender<BrowserResult<()>>),
+    Pong(Vec<u8>),
+    Close(Option<u16>, String, oneshot::Sender<BrowserResult<()>>),
+}
+
 enum CdpTransport {
-    WebSocket(AsyncMutex<WsWriter>),
+    WebSocket(Mutex<Option<mpsc::Sender<WsOutMsg>>>),
     Channel(Mutex<Option<mpsc::Sender<String>>>),
 }
 
 impl CdpTransport {
-    async fn send_text(&self, text: &str) -> BrowserResult<()> {
+    async fn send_text(&self, text: String) -> BrowserResult<()> {
         match self {
-            Self::WebSocket(writer) => {
-                let mut writer = writer.lock().await;
-                writer.send_text(text).await
+            Self::WebSocket(tx_lock) => {
+                let tx = tx_lock.lock().clone().ok_or_else(|| {
+                    BrowserError::WebSocket("CDP WebSocket connection is closed".into())
+                })?;
+                let (ack_tx, ack_rx) = oneshot::channel();
+                tx.send(WsOutMsg::Text(text, ack_tx)).await.map_err(|_| {
+                    BrowserError::WebSocket("CDP WebSocket writer is closed".into())
+                })?;
+                ack_rx.await.map_err(|_| {
+                    BrowserError::WebSocket("CDP WebSocket writer terminated before sending".into())
+                })?
             }
             Self::Channel(tx_lock) => {
                 let tx = tx_lock.lock().clone().ok_or_else(|| {
                     BrowserError::WebSocket("CDP channel transport is closed".into())
                 })?;
-                tx.send(text.to_string()).await.map_err(|_| {
+                tx.send(text).await.map_err(|_| {
                     BrowserError::WebSocket("CDP channel transport is closed".into())
                 })
             }
         }
     }
 
-    async fn send_pong(&self, payload: &[u8]) -> BrowserResult<()> {
+    async fn send_pong(&self, payload: Vec<u8>) -> BrowserResult<()> {
         match self {
-            Self::WebSocket(writer) => {
-                let mut writer = writer.lock().await;
-                writer.send_pong(payload).await
+            Self::WebSocket(tx_lock) => {
+                let tx = tx_lock.lock().clone().ok_or_else(|| {
+                    BrowserError::WebSocket("CDP WebSocket connection is closed".into())
+                })?;
+                tx.send(WsOutMsg::Pong(payload)).await.map_err(|_| {
+                    BrowserError::WebSocket("CDP WebSocket writer is closed".into())
+                })
             }
             Self::Channel(_) => Ok(()),
         }
@@ -77,9 +97,20 @@ impl CdpTransport {
 
     async fn send_close(&self, code: Option<u16>, reason: &str) -> BrowserResult<()> {
         match self {
-            Self::WebSocket(writer) => {
-                let mut writer = writer.lock().await;
-                writer.send_close(code, reason).await
+            Self::WebSocket(tx_lock) => {
+                let Some(tx) = tx_lock.lock().take() else {
+                    return Ok(());
+                };
+                let (ack_tx, ack_rx) = oneshot::channel();
+                if tx
+                    .send(WsOutMsg::Close(code, reason.to_string(), ack_tx))
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(1), ack_rx).await;
+                Ok(())
             }
             Self::Channel(tx_lock) => {
                 tx_lock.lock().take();
@@ -88,9 +119,14 @@ impl CdpTransport {
         }
     }
 
-    fn close_channel_sync(&self) {
-        if let Self::Channel(tx_lock) = self {
-            tx_lock.lock().take();
+    fn close_sync(&self) {
+        match self {
+            Self::WebSocket(tx_lock) => {
+                tx_lock.lock().take();
+            }
+            Self::Channel(tx_lock) => {
+                tx_lock.lock().take();
+            }
         }
     }
 }
@@ -102,12 +138,28 @@ struct CdpClientInner {
     transport: CdpTransport,
     pending: Mutex<HashMap<u64, oneshot::Sender<BrowserResult<Value>>>>,
     console_buffers: Mutex<HashMap<String, VecDeque<ConsoleMessage>>>,
+    isolated_worlds: Mutex<HashMap<String, i64>>,
     events_tx: broadcast::Sender<CdpEvent>,
     reader_abort: Mutex<Option<AbortHandle>>,
 }
 
+struct PendingGuard<'a> {
+    inner: &'a CdpClientInner,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.inner.pending.lock().remove(&self.id);
+        }
+    }
+}
+
 impl Drop for CdpClientInner {
     fn drop(&mut self) {
+        self.transport.close_sync();
         if let Some(handle) = self.reader_abort.lock().take() {
             handle.abort();
         }
@@ -132,16 +184,23 @@ impl CdpClient {
         let ws = WsStream::connect(ws_url, timeout).await?;
         let (reader, writer) = ws.into_split();
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (out_tx, out_rx) = mpsc::channel(WS_OUTGOING_CHANNEL_CAPACITY);
 
         let inner = Arc::new(CdpClientInner {
             ws_url: ws_url.to_string(),
             next_id: AtomicU64::new(1),
             alive: AtomicBool::new(true),
-            transport: CdpTransport::WebSocket(AsyncMutex::new(writer)),
+            transport: CdpTransport::WebSocket(Mutex::new(Some(out_tx))),
             pending: Mutex::new(HashMap::new()),
             console_buffers: Mutex::new(HashMap::new()),
+            isolated_worlds: Mutex::new(HashMap::new()),
             events_tx,
             reader_abort: Mutex::new(None),
+        });
+
+        let writer_inner = Arc::clone(&inner);
+        tokio::spawn(async move {
+            cdp_ws_writer_loop(writer, out_rx, writer_inner).await;
         });
 
         let reader_inner = Arc::clone(&inner);
@@ -172,6 +231,7 @@ impl CdpClient {
             transport: CdpTransport::Channel(Mutex::new(Some(outgoing_tx))),
             pending: Mutex::new(HashMap::new()),
             console_buffers: Mutex::new(HashMap::new()),
+            isolated_worlds: Mutex::new(HashMap::new()),
             events_tx,
             reader_abort: Mutex::new(None),
         });
@@ -232,6 +292,11 @@ impl CdpClient {
     }
 
     /// Send a CDP command with an explicit response timeout.
+    ///
+    /// Both the outbound frame transmission and response wait are bounded by `timeout`.
+    /// Outbound WebSocket writes execute on a dedicated writer task so caller cancellation
+    /// never leaves a half-written frame on the wire, and an RAII drop guard guarantees
+    /// cleanup of `pending` entries on early return or cancellation.
     pub async fn send_with_timeout(
         &self,
         method: &str,
@@ -260,49 +325,122 @@ impl CdpClient {
 
         let (tx, rx) = oneshot::channel();
         self.inner.pending.lock().insert(id, tx);
+        let mut pending_guard = PendingGuard {
+            inner: &self.inner,
+            id,
+            armed: true,
+        };
 
-        let write_result = match &self.inner.transport {
-            CdpTransport::WebSocket(writer) => {
-                let mut writer = writer.lock().await;
-                if !self.is_alive() {
-                    self.inner.pending.lock().remove(&id);
-                    return Err(BrowserError::WebSocket(
-                        "CDP WebSocket connection is closed".into(),
-                    ));
-                }
-                writer.send_text(&serialized).await
+        let op = async {
+            if !self.is_alive() {
+                return Err(BrowserError::WebSocket(
+                    "CDP WebSocket connection is closed".into(),
+                ));
             }
-            CdpTransport::Channel(_) => {
-                if !self.is_alive() {
-                    self.inner.pending.lock().remove(&id);
-                    return Err(BrowserError::WebSocket(
-                        "CDP channel transport is closed".into(),
-                    ));
-                }
-                self.inner.transport.send_text(&serialized).await
+            if let Err(err) = self.inner.transport.send_text(serialized).await {
+                self.inner.alive.store(false, Ordering::SeqCst);
+                self.inner.transport.close_sync();
+                return Err(err);
+            }
+            match rx.await {
+                Ok(res) => res,
+                Err(_) => Err(BrowserError::WebSocket(format!(
+                    "CDP connection closed while waiting for response to '{method}'"
+                ))),
             }
         };
 
-        if let Err(err) = write_result {
-            self.inner.pending.lock().remove(&id);
-            self.inner.alive.store(false, Ordering::SeqCst);
-            self.inner.transport.close_channel_sync();
-            return Err(err);
-        }
-
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(BrowserError::WebSocket(format!(
-                "CDP connection closed while waiting for response to '{method}'"
-            ))),
-            Err(_) => {
+        match tokio::time::timeout(timeout, op).await {
+            Ok(result) => {
+                pending_guard.armed = false;
+                // Ensure removal in case an error occurred before the reader drained `id`.
                 self.inner.pending.lock().remove(&id);
-                Err(BrowserError::Timeout {
-                    context: format!("CDP command '{method}'"),
-                    timeout_ms: timeout.as_millis() as u64,
-                })
+                result
             }
+            Err(_) => Err(BrowserError::Timeout {
+                context: format!("CDP command '{method}'"),
+                timeout_ms: timeout.as_millis() as u64,
+            }),
         }
+    }
+
+    /// Evaluate an internal automation script inside a dedicated CDP Isolated World
+    /// (`"ollie_automation"`) cached per `session_id`, isolating `window.__ollieRefs`
+    /// and element lookups from untrusted main-world page scripts.
+    pub(crate) async fn evaluate_in_isolated_world(
+        &self,
+        session_id: &str,
+        expression: &str,
+        await_promise: bool,
+        user_gesture: bool,
+    ) -> BrowserResult<Value> {
+        let cached = self.inner.isolated_worlds.lock().get(session_id).copied();
+        let ctx_id = match cached {
+            Some(id) => id,
+            None => self.create_isolated_world(session_id).await?,
+        };
+
+        let eval_params = |context_id: i64| {
+            json!({
+                "expression": expression,
+                "contextId": context_id,
+                "returnByValue": true,
+                "awaitPromise": await_promise,
+                "userGesture": user_gesture,
+            })
+        };
+
+        match self
+            .send("Runtime.evaluate", eval_params(ctx_id), Some(session_id))
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(err) if cached.is_some() && is_destroyed_context_error(&err) => {
+                self.invalidate_isolated_world(session_id);
+                let fresh_id = self.create_isolated_world(session_id).await?;
+                self.send("Runtime.evaluate", eval_params(fresh_id), Some(session_id))
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) fn invalidate_isolated_world(&self, session_id: &str) {
+        self.inner.isolated_worlds.lock().remove(session_id);
+    }
+
+    async fn create_isolated_world(&self, session_id: &str) -> BrowserResult<i64> {
+        let tree = self
+            .send("Page.getFrameTree", json!({}), Some(session_id))
+            .await?;
+        let frame_id = tree["frameTree"]["frame"]["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                BrowserError::JsEvaluation(
+                    "Page.getFrameTree did not return a main frame id for isolated world".into(),
+                )
+            })?;
+        let world = self
+            .send(
+                "Page.createIsolatedWorld",
+                json!({
+                    "frameId": frame_id,
+                    "worldName": OLLIE_AUTOMATION_WORLD,
+                }),
+                Some(session_id),
+            )
+            .await?;
+        let ctx_id = world["executionContextId"].as_i64().ok_or_else(|| {
+            BrowserError::JsEvaluation(
+                "Page.createIsolatedWorld did not return executionContextId".into(),
+            )
+        })?;
+        self.inner
+            .isolated_worlds
+            .lock()
+            .insert(session_id.to_string(), ctx_id);
+        Ok(ctx_id)
     }
 
     /// Subscribe to the broadcast stream of incoming CDP events.
@@ -331,14 +469,20 @@ impl CdpClient {
     }
 
     /// Gracefully close the underlying transport and stop the background reader.
+    ///
+    /// Stops and clears any active Chrome control indicator *before* marking the
+    /// transport dead and closing the WebSocket so on-page badges are removed cleanly.
     pub async fn close(&self) {
+        if let Some(indicator) = &self.indicator {
+            indicator.stop_and_wait().await;
+        }
         self.inner.alive.store(false, Ordering::SeqCst);
         let _ = self
             .inner
             .transport
             .send_close(Some(1000), "client closing")
             .await;
-        self.disconnect();
+        self.shutdown_transport();
     }
 
     /// Immediately revoke all shared handles, including on synchronous settings changes.
@@ -349,12 +493,60 @@ impl CdpClient {
             indicator.stop();
             return;
         }
+        self.shutdown_transport();
+    }
+
+    fn shutdown_transport(&self) {
         self.inner.alive.store(false, Ordering::SeqCst);
-        self.inner.transport.close_channel_sync();
+        self.inner.transport.close_sync();
+        self.inner.isolated_worlds.lock().clear();
         if let Some(handle) = self.inner.reader_abort.lock().take() {
             handle.abort();
         }
         fail_all_pending(&self.inner, "CDP client closed");
+    }
+}
+
+fn is_destroyed_context_error(err: &BrowserError) -> bool {
+    match err {
+        BrowserError::Cdp { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("cannot find context with specified id")
+                || lower.contains("execution context was destroyed")
+                || lower.contains("unique context id not found")
+        }
+        _ => false,
+    }
+}
+
+async fn cdp_ws_writer_loop(
+    mut writer: WsWriter,
+    mut rx: mpsc::Receiver<WsOutMsg>,
+    inner: Arc<CdpClientInner>,
+) {
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            WsOutMsg::Text(text, ack) => {
+                let res = writer.send_text(&text).await;
+                let failed = res.is_err();
+                let _ = ack.send(res);
+                if failed {
+                    inner.alive.store(false, Ordering::SeqCst);
+                    break;
+                }
+            }
+            WsOutMsg::Pong(payload) => {
+                if writer.send_pong(&payload).await.is_err() {
+                    inner.alive.store(false, Ordering::SeqCst);
+                    break;
+                }
+            }
+            WsOutMsg::Close(code, reason, ack) => {
+                let res = writer.send_close(code, &reason).await;
+                let _ = ack.send(res);
+                break;
+            }
+        }
     }
 }
 
@@ -363,7 +555,8 @@ async fn cdp_channel_reader_loop(mut rx: mpsc::Receiver<String>, inner: Arc<CdpC
         handle_cdp_json_message(&inner, &text);
     }
     inner.alive.store(false, Ordering::SeqCst);
-    inner.transport.close_channel_sync();
+    inner.transport.close_sync();
+    inner.isolated_worlds.lock().clear();
     fail_all_pending(&inner, "CDP channel closed");
 }
 
@@ -377,7 +570,7 @@ async fn cdp_reader_loop(mut reader: WsReader, inner: Arc<CdpClientInner>) {
                 trace!("Ignoring unexpected binary WebSocket frame on CDP channel");
             }
             Ok(Some(WsIncoming::Ping(payload))) => {
-                if let Err(err) = inner.transport.send_pong(&payload).await {
+                if let Err(err) = inner.transport.send_pong(payload).await {
                     break format!("Failed sending Pong on CDP channel: {err}");
                 }
             }
@@ -401,6 +594,8 @@ async fn cdp_reader_loop(mut reader: WsReader, inner: Arc<CdpClientInner>) {
     };
 
     inner.alive.store(false, Ordering::SeqCst);
+    inner.transport.close_sync();
+    inner.isolated_worlds.lock().clear();
     fail_all_pending(&inner, &reason);
 }
 
@@ -449,6 +644,25 @@ fn handle_cdp_json_message(inner: &CdpClientInner, text: &str) {
         if method == "Target.detachedFromTarget" {
             if let Some(detached_sid) = params.get("sessionId").and_then(Value::as_str) {
                 inner.console_buffers.lock().remove(detached_sid);
+                inner.isolated_worlds.lock().remove(detached_sid);
+            }
+        } else if method == "Runtime.executionContextDestroyed" {
+            if let Some(ctx_id) = params.get("executionContextId").and_then(Value::as_i64) {
+                inner.isolated_worlds.lock().retain(|_, &mut v| v != ctx_id);
+            }
+        } else if method == "Runtime.executionContextsCleared" {
+            if let Some(ref sid) = session_id {
+                inner.isolated_worlds.lock().remove(sid);
+            }
+        } else if method == "Page.frameNavigated" {
+            let is_main_frame = params
+                .get("frame")
+                .and_then(|f| f.get("parentId"))
+                .is_none();
+            if is_main_frame {
+                if let Some(ref sid) = session_id {
+                    inner.isolated_worlds.lock().remove(sid);
+                }
             }
         } else if let Some(console_msg) = parse_console_event(method, &params) {
             let key = session_id.clone().unwrap_or_default();
@@ -827,5 +1041,99 @@ mod tests {
         client2.disconnect();
         assert!(!client2.is_alive());
         assert!(out_rx2.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn send_with_timeout_cleans_pending_on_cancel_and_timeout_and_caches_isolated_world() {
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(16);
+        let (in_tx, in_rx) = mpsc::channel::<String>(16);
+        let client = CdpClient::from_channels("extension://test-iso".into(), out_tx, in_rx);
+
+        // 1. Timeout removes pending entry
+        let err = client
+            .send_with_timeout("Slow.cmd", json!({}), None, Duration::from_millis(30))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BrowserError::Timeout { .. }));
+        assert!(client.inner.pending.lock().is_empty());
+        let _ = out_rx.recv().await.unwrap();
+
+        // 2. Dropping a send future mid-flight removes pending entry via RAII Drop guard
+        {
+            let fut = client.send_with_timeout("Cancel.cmd", json!({}), None, Duration::from_secs(5));
+            tokio::pin!(fut);
+            tokio::select! {
+                biased;
+                _ = &mut fut => panic!("should not resolve without response"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+        assert!(client.inner.pending.lock().is_empty());
+        let _ = out_rx.recv().await.unwrap();
+
+        // 3. Isolated world is created once, cached across evaluations, and refreshed on context destroyed
+        let peer = tokio::spawn(async move {
+            let mut next_ctx = 100i64;
+            let mut create_calls = 0usize;
+            while let Some(raw) = out_rx.recv().await {
+                let req: Value = serde_json::from_str(&raw).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                let msg = match method {
+                    "Page.getFrameTree" => json!({
+                        "id": id,
+                        "result": { "frameTree": { "frame": { "id": "frame-main" } } }
+                    }),
+                    "Page.createIsolatedWorld" => {
+                        assert_eq!(req["params"]["worldName"], OLLIE_AUTOMATION_WORLD);
+                        create_calls += 1;
+                        next_ctx += 1;
+                        json!({
+                            "id": id,
+                            "result": { "executionContextId": next_ctx }
+                        })
+                    }
+                    "Runtime.evaluate" => {
+                        let ctx = req["params"]["contextId"].as_i64().unwrap();
+                        let expr = req["params"]["expression"].as_str().unwrap();
+                        if expr == "stale_once" && ctx == 101 {
+                            json!({
+                                "id": id,
+                                "error": { "code": -32000, "message": "Cannot find context with specified id" }
+                            })
+                        } else {
+                            json!({
+                                "id": id,
+                                "result": { "result": { "type": "number", "value": ctx } }
+                            })
+                        }
+                    }
+                    other => panic!("unexpected method {other}"),
+                };
+                in_tx.send(msg.to_string()).await.unwrap();
+            }
+            create_calls
+        });
+
+        let r1 = client
+            .evaluate_in_isolated_world("sess-a", "first", false, false)
+            .await
+            .unwrap();
+        assert_eq!(r1["result"]["value"], 101);
+        // Cached context reused without recreating
+        let r2 = client
+            .evaluate_in_isolated_world("sess-a", "second", false, false)
+            .await
+            .unwrap();
+        assert_eq!(r2["result"]["value"], 101);
+        // Destroyed context error refreshes isolated world transparently
+        let r3 = client
+            .evaluate_in_isolated_world("sess-a", "stale_once", false, false)
+            .await
+            .unwrap();
+        assert_eq!(r3["result"]["value"], 102);
+
+        client.disconnect();
+        assert_eq!(peer.await.unwrap(), 2);
     }
 }

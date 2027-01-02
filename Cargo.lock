@@ -3829,6 +3829,7 @@ dependencies = [
  "ollie-engine",
  "ollie-storage",
  "parking_lot",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",

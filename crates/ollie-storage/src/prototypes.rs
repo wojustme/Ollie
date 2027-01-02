@@ -4,6 +4,8 @@ use ollie_core::{
     MAX_PROTOTYPES_PER_TURN, MAX_PROTOTYPE_BYTES, MAX_PROTOTYPE_REVISIONS, OLLIE_AGENT_ID,
 };
 
+const MAX_PROTOTYPE_PATCH_EDITS: usize = 256;
+
 fn invalid(message: &str) -> OllieError {
     OllieError::InvalidInput(message.into())
 }
@@ -282,10 +284,24 @@ impl OllieStore {
         if input.edits.is_empty() {
             return Err(invalid("Provide at least one edit to patch the prototype."));
         }
+        if input.edits.len() > MAX_PROTOTYPE_PATCH_EDITS {
+            return Err(invalid(&format!(
+                "Too many edits in a single patch (maximum {MAX_PROTOTYPE_PATCH_EDITS})."
+            )));
+        }
         for (idx, edit) in input.edits.iter().enumerate() {
             if edit.old_text.is_empty() {
                 return Err(invalid(&format!(
                     "Edit #{}: oldText must not be empty.",
+                    idx + 1
+                )));
+            }
+            if edit.old_text.len() > MAX_PROTOTYPE_BYTES
+                || edit.new_text.len() > MAX_PROTOTYPE_BYTES
+                || edit.new_text.contains('\0')
+            {
+                return Err(invalid(&format!(
+                    "Edit #{}: edit text exceeds 256 KiB limit or contains NUL bytes.",
                     idx + 1
                 )));
             }
@@ -348,9 +364,11 @@ impl OllieStore {
                     idx + 1
                 )));
             }
-            let mut updated = String::with_capacity(
-                html.len() - matched.len() + edit.new_text.len(),
-            );
+            let new_len = html.len() - matched.len() + edit.new_text.len();
+            if new_len > MAX_PROTOTYPE_BYTES {
+                return Err(invalid("Use a complete HTML document up to 256 KiB."));
+            }
+            let mut updated = String::with_capacity(new_len);
             updated.push_str(&html[..start]);
             updated.push_str(&edit.new_text);
             updated.push_str(&html[start + matched.len()..]);
@@ -1538,5 +1556,94 @@ mod tests {
             .recent_thread_image_attachments(&thread.thread_id, None, 0)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn patch_prototype_rejects_excessive_edit_count_and_mid_loop_amplification() {
+        let store = OllieStore::open_in_memory().unwrap();
+        let thread = store
+            .create_thread(CreateThreadInput::default())
+            .unwrap()
+            .thread_id;
+        let turn = running(&store, &thread, 1);
+        let proto = store
+            .publish_prototype(
+                &thread,
+                &turn.turn_id,
+                &PublishPrototype {
+                    prototype_id: None,
+                    base_version: None,
+                    title: "Bounds Test".into(),
+                    html: "<html><body><div id=\"a\">X</div><div id=\"b\">Y</div></body></html>"
+                        .into(),
+                },
+            )
+            .unwrap();
+
+        // Exceeding MAX_PROTOTYPE_PATCH_EDITS is rejected.
+        let too_many_edits: Vec<PrototypeEdit> = (0..=MAX_PROTOTYPE_PATCH_EDITS)
+            .map(|i| PrototypeEdit {
+                old_text: format!("missing_{i}"),
+                new_text: "z".into(),
+            })
+            .collect();
+        assert!(store
+            .patch_prototype(
+                &thread,
+                &turn.turn_id,
+                &PatchPrototype {
+                    prototype_id: proto.prototype_id.clone(),
+                    base_version: 1,
+                    title: None,
+                    edits: too_many_edits,
+                },
+            )
+            .is_err());
+
+        // Oversized new_text is rejected early.
+        assert!(store
+            .patch_prototype(
+                &thread,
+                &turn.turn_id,
+                &PatchPrototype {
+                    prototype_id: proto.prototype_id.clone(),
+                    base_version: 1,
+                    title: None,
+                    edits: vec![PrototypeEdit {
+                        old_text: ">X<".into(),
+                        new_text: "A".repeat(MAX_PROTOTYPE_BYTES + 1),
+                    }],
+                },
+            )
+            .is_err());
+
+        // Mid-loop edit amplification exceeding MAX_PROTOTYPE_BYTES is rejected even if a later
+        // edit would shrink the document back under the limit.
+        let half_plus = "A".repeat(MAX_PROTOTYPE_BYTES / 2 + 1024);
+        assert!(store
+            .patch_prototype(
+                &thread,
+                &turn.turn_id,
+                &PatchPrototype {
+                    prototype_id: proto.prototype_id.clone(),
+                    base_version: 1,
+                    title: None,
+                    edits: vec![
+                        PrototypeEdit {
+                            old_text: ">X<".into(),
+                            new_text: format!(">{half_plus}<"),
+                        },
+                        PrototypeEdit {
+                            old_text: ">Y<".into(),
+                            new_text: format!(">{half_plus}<"),
+                        },
+                        PrototypeEdit {
+                            old_text: half_plus.clone(),
+                            new_text: "small".into(),
+                        },
+                    ],
+                },
+            )
+            .is_err());
     }
 }

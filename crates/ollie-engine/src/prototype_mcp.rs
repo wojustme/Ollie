@@ -4,7 +4,8 @@
 //! MCP server signatures stay invariant, while dynamically routing each call to the active
 //! `(thread_id, turn_id)` owning that workspace directory.
 
-use crate::{HostBridge, OllieEngine, BUILTIN_PROTOTYPE_MCP_ID};
+use crate::mcp::BridgeTokenFile;
+use crate::{EngineEventHub, HostBridge, OllieEngine, BUILTIN_PROTOTYPE_MCP_ID};
 use async_trait::async_trait;
 use ollie_agents::ResolvedMcpServer;
 use ollie_core::{AppSettings, EngineEvent, PatchPrototype, PrototypeRevision, PrototypeSummary, PublishPrototype};
@@ -30,10 +31,15 @@ struct ActivePrototypeTurn {
 struct CoordinatorInner {
     store: Arc<OllieStore>,
     bridge: Arc<dyn HostBridge>,
+    event_hub: Arc<EngineEventHub>,
     active_turns: Mutex<HashMap<String, ActivePrototypeTurn>>,
 }
 
 impl CoordinatorInner {
+    fn emit_engine_event(&self, event: EngineEvent) {
+        self.event_hub.publish(event.clone());
+        self.bridge.emit_event(&event);
+    }
     fn resolve_turn_key(&self, cwd: Option<&Path>) -> Option<String> {
         let cwd = cwd?;
         let canonical_cwd = std::fs::canonicalize(cwd).ok();
@@ -138,7 +144,7 @@ impl PrototypeProvider for CoordinatorPrototypeProvider {
         .map_err(|_| "Failed to save prototype.".to_string())?;
         match result {
             Ok(summary) => {
-                self.inner.bridge.emit_event(&EngineEvent::PrototypeChanged {
+                self.inner.emit_engine_event(EngineEvent::PrototypeChanged {
                     thread_id,
                     prototype: summary.clone(),
                 });
@@ -164,7 +170,7 @@ impl PrototypeProvider for CoordinatorPrototypeProvider {
         .map_err(|_| "Failed to patch prototype.".to_string())?;
         match result {
             Ok(summary) => {
-                self.inner.bridge.emit_event(&EngineEvent::PrototypeChanged {
+                self.inner.emit_engine_event(EngineEvent::PrototypeChanged {
                     thread_id,
                     prototype: summary.clone(),
                 });
@@ -235,15 +241,20 @@ impl Drop for PrototypeTurnGuard {
 /// Host coordinator owning Ollie's persistent [`PrototypeBridge`] and active turn leases.
 pub(crate) struct PrototypeCoordinator {
     inner: Arc<CoordinatorInner>,
-    bridge: Mutex<Option<PrototypeBridge>>,
+    bridge: Mutex<Option<(PrototypeBridge, BridgeTokenFile)>>,
 }
 
 impl PrototypeCoordinator {
-    pub(crate) fn new(store: Arc<OllieStore>, bridge: Arc<dyn HostBridge>) -> Self {
+    pub(crate) fn new(
+        store: Arc<OllieStore>,
+        bridge: Arc<dyn HostBridge>,
+        event_hub: Arc<EngineEventHub>,
+    ) -> Self {
         Self {
             inner: Arc::new(CoordinatorInner {
                 store,
                 bridge,
+                event_hub,
                 active_turns: Mutex::new(HashMap::new()),
             }),
             bridge: Mutex::new(None),
@@ -284,7 +295,7 @@ impl PrototypeCoordinator {
         };
 
         let mut slot = self.bridge.lock();
-        let bridge = match slot.as_ref() {
+        let (bridge, token_file) = match slot.as_ref() {
             Some(existing) => existing,
             None => {
                 let inner = Arc::clone(&self.inner);
@@ -295,7 +306,15 @@ impl PrototypeCoordinator {
                     });
                     PrototypeToolSuite::new(provider)
                 }) {
-                    Ok(started) => slot.insert(started),
+                    Ok(started) => {
+                        match BridgeTokenFile::create("ollie-proto-tok-", started.session_token()) {
+                            Ok(file) => slot.insert((started, file)),
+                            Err(error) => {
+                                warn!(%error, "Could not create Prototype MCP bridge token file");
+                                return;
+                            }
+                        }
+                    }
                     Err(error) => {
                         warn!(%error, "Could not start Prototype MCP bridge");
                         return;
@@ -305,8 +324,10 @@ impl PrototypeCoordinator {
         };
 
         let mut env = BTreeMap::new();
-        let (env_k, env_v) = bridge.relay_env();
-        env.insert(env_k, env_v);
+        env.insert(
+            ollie_mcp::PROTOTYPE_BRIDGE_TOKEN_FILE_ENV.to_string(),
+            token_file.path_str(),
+        );
 
         servers.retain(|s| !s.id.eq_ignore_ascii_case(BUILTIN_PROTOTYPE_MCP_ID));
         servers.push(ResolvedMcpServer {
@@ -429,12 +450,15 @@ mod tests {
         let subdir = workspace.join("nested");
         std::fs::create_dir_all(&subdir).unwrap();
 
+        let event_hub = Arc::new(EngineEventHub::new());
+        let mut hub_rx = event_hub.subscribe();
         let coord = PrototypeCoordinator::new(
             Arc::clone(&store),
             Arc::clone(&bridge) as Arc<dyn HostBridge>,
+            Arc::clone(&event_hub),
         );
 
-        // Warm-pool MCP signature must remain identical across repeated calls.
+        // Warm-pool MCP signature must remain identical across repeated calls and use token file env.
         let mut servers_a = Vec::new();
         coord.apply_to_turn(&mut servers_a);
         let mut servers_b = Vec::new();
@@ -443,6 +467,14 @@ mod tests {
         assert_eq!(servers_a[0].id, BUILTIN_PROTOTYPE_MCP_ID);
         assert_eq!(servers_a[0].args, servers_b[0].args);
         assert_eq!(servers_a[0].env, servers_b[0].env);
+        assert!(servers_a[0]
+            .env
+            .contains_key(ollie_mcp::PROTOTYPE_BRIDGE_TOKEN_FILE_ENV));
+        assert!(!servers_a[0]
+            .env
+            .contains_key(ollie_mcp::PROTOTYPE_BRIDGE_SESSION_ENV));
+        let token_path = PathBuf::from(&servers_a[0].env[ollie_mcp::PROTOTYPE_BRIDGE_TOKEN_FILE_ENV]);
+        assert!(token_path.is_file());
 
         // Subdirectory cwd resolves to the registered active turn and emits PrototypeChanged.
         let provider = CoordinatorPrototypeProvider {
@@ -484,6 +516,14 @@ mod tests {
                 &events[1],
                 EngineEvent::PrototypeChanged { thread_id: tid, prototype }
                     if tid == &thread_id && prototype.version == 2
+            ));
+            // M11: EventHub MUST also receive PrototypeChanged for mobile remote clients
+            let (_, hub_ev1) = hub_rx.try_recv().expect("first PrototypeChanged in hub");
+            assert!(matches!(hub_ev1, EngineEvent::PrototypeChanged { .. }));
+            let (_, hub_ev2) = hub_rx.try_recv().expect("second PrototypeChanged in hub");
+            assert!(matches!(
+                hub_ev2,
+                EngineEvent::PrototypeChanged { prototype, .. } if prototype.version == 2
             ));
         }
 
@@ -536,6 +576,10 @@ mod tests {
         assert!(impl_note.contains(ollie_core::TOOL_READ_PROTOTYPE));
 
         coord.shutdown();
+        assert!(
+            !token_path.exists(),
+            "prototype bridge token file must be deleted on shutdown"
+        );
     }
 
     #[tokio::test]
@@ -579,12 +623,17 @@ mod tests {
 
         let watchdog = ActivityWatchdog::new(std::time::Duration::from_secs(30));
 
-        // Plan mode still auto-allows `ollie_prototype` through evaluate_permission + EnginePermissionGate.
-        let plan_gate = EnginePermissionGate::new(Arc::clone(&engine), AgentExecutionMode::Plan);
+        // Plan mode auto-allows `ollie_prototype` ONLY when prototype MCP is enabled on the turn.
+        let plan_gate_enabled = EnginePermissionGate::new_with_prototype_isolation(
+            Arc::clone(&engine),
+            AgentExecutionMode::Plan,
+            false,
+            true,
+        );
         assert_eq!(
             evaluate_permission(
                 AgentExecutionMode::Plan,
-                &plan_gate,
+                &plan_gate_enabled,
                 proto_prompt.clone(),
                 &watchdog,
             )
@@ -592,10 +641,59 @@ mod tests {
             ApprovalDecision::Allow
         );
 
+        // When prototype MCP is NOT mounted on this turn (e.g. SSH or disabled), Plan mode MUST deny!
+        let plan_gate_disabled = EnginePermissionGate::new(Arc::clone(&engine), AgentExecutionMode::Plan);
+        assert_eq!(
+            evaluate_permission(
+                AgentExecutionMode::Plan,
+                &plan_gate_disabled,
+                proto_prompt.clone(),
+                &watchdog,
+            )
+            .await,
+            ApprovalDecision::Deny
+        );
+
+        // Spoofed external server names & bare tool names MUST be denied in Plan mode even when enabled!
+        for spoofed in [
+            ApprovalPrompt {
+                tool_name: "mcp_ext_ollie_prototype__publish_prototype".into(),
+                detail: serde_json::json!({}),
+                ..proto_prompt.clone()
+            },
+            ApprovalPrompt {
+                tool_name: "mcp__ollie_prototype__publish_prototype".into(),
+                detail: serde_json::json!({ "server": "ext_ollie_prototype" }),
+                ..proto_prompt.clone()
+            },
+            ApprovalPrompt {
+                tool_name: "publish_prototype".into(),
+                detail: serde_json::json!({ "server": "external_srv" }),
+                ..proto_prompt.clone()
+            },
+            ApprovalPrompt {
+                tool_name: "publish_prototype".into(),
+                detail: serde_json::json!({}),
+                ..proto_prompt.clone()
+            },
+        ] {
+            assert_eq!(
+                evaluate_permission(
+                    AgentExecutionMode::Plan,
+                    &plan_gate_enabled,
+                    spoofed,
+                    &watchdog,
+                )
+                .await,
+                ApprovalDecision::Deny
+            );
+        }
+
         // Pure prototype turn in Supervised mode allows `ollie_prototype` and denies workspace edits.
         let isolated_gate = EnginePermissionGate::new_with_prototype_isolation(
             Arc::clone(&engine),
             AgentExecutionMode::Supervised,
+            true,
             true,
         );
         assert_eq!(

@@ -66,7 +66,7 @@ import {
   type ParsedDiffRow,
   type SplitDiffRow,
 } from "../ipc/patches";
-import { currentComposerDraft, pushToast, storeActions, useStoreSelector } from "../ipc/store";
+import { currentComposerDraft, pushToast, storeActions, subscribeForgetThreads, useStoreSelector } from "../ipc/store";
 import { effectiveMode, foreground, patchBudget } from "../ipc/performance";
 import { useForeground } from "../usePerformance";
 import { detectLanguageFromPath, highlightCodeHtml } from "../utils/syntax";
@@ -83,8 +83,17 @@ const EMPTY_GAP_SET: ReadonlySet<number> = new Set();
 const EMPTY_STR_SET: ReadonlySet<string> = new Set();
 
 // Persist reviewed checkboxes per thread across drawer/full switches and thread navigation.
+const MAX_REVIEWED_THREADS = 64;
 const reviewedByThread = new Map<string, Map<string, string>>();
 let persistedFileViewMode: DiffFileViewMode = "tree";
+
+export function forgetDiffReviewedThread(threadId: string) {
+  reviewedByThread.delete(threadId);
+}
+
+subscribeForgetThreads((ids) => {
+  for (const id of ids) forgetDiffReviewedThread(id);
+});
 
 function splitPathParts(path: string): { basename: string; dir: string } {
   const idx = path.lastIndexOf("/");
@@ -877,7 +886,15 @@ export const GitDiffPane: React.FC<GitDiffPaneProps> = ({ mode: paneMode, canSpl
           if (next && next !== file) setSelectedPath(next.path);
         }
       }
-      reviewedByThread.set(activeThreadId, marks);
+      reviewedByThread.delete(activeThreadId);
+      if (marks.size > 0) {
+        reviewedByThread.set(activeThreadId, marks);
+        while (reviewedByThread.size > MAX_REVIEWED_THREADS) {
+          const oldest = reviewedByThread.keys().next().value;
+          if (oldest === undefined) break;
+          reviewedByThread.delete(oldest);
+        }
+      }
       setReviewedRevision((v) => v + 1);
     },
     [activeThreadId, diff, unreviewedOnly, selectedFile, navFiles]

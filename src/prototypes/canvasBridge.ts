@@ -23,6 +23,7 @@ type ToggleRequest = {
   item?: PrototypeSummary;
 };
 
+const MAX_STATUS_THREADS = 128;
 const statusByThread = new Map<string, PrototypeCanvasStatus>();
 const statusListeners = new Set<() => void>();
 const toggleListeners = new Set<(req: ToggleRequest) => void>();
@@ -42,10 +43,25 @@ export function publishPrototypeCanvasStatus(status: PrototypeCanvasStatus) {
     prev.latestTitle === status.latestTitle &&
     prev.open === status.open
   ) {
+    // Refresh LRU position without notifying listeners when unchanged.
+    statusByThread.delete(status.threadId);
+    statusByThread.set(status.threadId, prev);
     return;
   }
+  statusByThread.delete(status.threadId);
   statusByThread.set(status.threadId, status);
+  while (statusByThread.size > MAX_STATUS_THREADS) {
+    const oldest = statusByThread.keys().next().value;
+    if (oldest === undefined) break;
+    statusByThread.delete(oldest);
+  }
   notifyStatus();
+}
+
+export function forgetPrototypeCanvasStatus(threadId: string) {
+  const deleted = statusByThread.delete(threadId);
+  if (pendingOpen?.threadId === threadId) pendingOpen = null;
+  if (deleted) notifyStatus();
 }
 
 export function getPrototypeCanvasStatus(threadId: string | null): PrototypeCanvasStatus {

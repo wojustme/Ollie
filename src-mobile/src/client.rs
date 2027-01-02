@@ -8,7 +8,9 @@
 //! - Encrypted Ping/Pong zombie-socket detection + instant foreground wake (`resume_connection`)
 //! - Multiplexed RPC requests and live `SequencedControlEvent` forwarding
 
-use ollie_control_protocol::mdns::{discover_lan_hosts, DiscoveredLanHost};
+use ollie_control_protocol::mdns::{
+    discover_lan_hosts, is_valid_lan_endpoint, DiscoveredLanHost, MAX_DISCOVERY_ENDPOINTS,
+};
 use ollie_control_protocol::ws::{connect_ws, EncryptedWsStream};
 use ollie_control_protocol::{
     decode_pubkey_b64, parse_pairing_qr_uri, pubkey_short_tag, ControlRequest, ControlResponse,
@@ -19,7 +21,7 @@ use ollie_control_protocol::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -29,7 +31,8 @@ pub type EventSink = Arc<dyn Fn(SequencedControlEvent) + Send + Sync>;
 pub type StateSink = Arc<dyn Fn(MobileConnectionState) + Send + Sync>;
 pub type PinnedHostStoreSink = Arc<dyn Fn(Option<PinnedHostTarget>) + Send + Sync>;
 
-const MAX_SAVED_ENDPOINTS: usize = 12;
+const MAX_SAVED_ENDPOINTS: usize = MAX_DISCOVERY_ENDPOINTS;
+const MAX_HANDSHAKE_REPLY_BYTES: usize = 8 * 1024;
 
 /// Persisted Desktop host identity + candidate LAN endpoints for automatic reconnects across
 /// iOS background drops and cold app restarts.
@@ -147,6 +150,7 @@ fn merge_endpoints(
     let mut push_unique = |raw: &str| {
         let trimmed = raw.trim();
         if !trimmed.is_empty()
+            && is_valid_lan_endpoint(trimmed)
             && out.len() < MAX_SAVED_ENDPOINTS
             && !out.iter().any(|e| e == trimmed)
         {
@@ -163,6 +167,10 @@ fn merge_endpoints(
         push_unique(ep);
     }
     out
+}
+
+async fn wait_for_gen_superseded(gen_rx: &mut watch::Receiver<u64>, gen: u64) {
+    let _ = gen_rx.wait_for(|&current| current != gen).await;
 }
 
 fn backoff_delay(attempt: u32, initial: Duration, max: Duration) -> Duration {
@@ -192,6 +200,8 @@ pub struct LanControlClient {
     state: Mutex<MobileConnectionState>,
     active: Mutex<Option<ActiveTransport>>,
     reconnect: Mutex<ReconnectControl>,
+    generation_tx: watch::Sender<u64>,
+    resync_nonce: AtomicU64,
     reconnect_wake: Arc<Notify>,
     immediate_reconnect: AtomicBool,
     on_event: EventSink,
@@ -246,6 +256,7 @@ impl LanControlClient {
         on_state: StateSink,
         on_pinned_change: PinnedHostStoreSink,
     ) -> Arc<Self> {
+        let (generation_tx, _) = watch::channel(0u64);
         Arc::new(Self {
             device_keypair,
             platform,
@@ -254,12 +265,20 @@ impl LanControlClient {
             state: Mutex::new(MobileConnectionState::default()),
             active: Mutex::new(None),
             reconnect: Mutex::new(ReconnectControl::default()),
+            generation_tx,
+            resync_nonce: AtomicU64::new(0),
             reconnect_wake: Arc::new(Notify::new()),
             immediate_reconnect: AtomicBool::new(false),
             on_event,
             on_state,
             on_pinned_change,
         })
+    }
+
+    fn is_gen_still_active(&self, gen: u64) -> bool {
+        let rc = self.reconnect.lock();
+        let st = self.state.lock();
+        !rc.user_disconnected && st.connection_generation == gen
     }
 
     pub fn device_fingerprint(&self) -> String {
@@ -575,21 +594,21 @@ impl LanControlClient {
         endpoints: &[String],
         per_attempt_timeout: Duration,
     ) -> Result<(String, TcpStream), String> {
-        if endpoints.is_empty() {
-            return Err("QR code contains no LAN endpoints".to_owned());
+        let validated = merge_endpoints(None, endpoints, &[]);
+        if validated.is_empty() {
+            return Err("No valid private LAN endpoints to connect".to_owned());
         }
         let mut set = tokio::task::JoinSet::new();
-        for ep in endpoints {
-            let ep_clone = ep.clone();
+        for ep in validated {
             set.spawn(async move {
-                match tokio::time::timeout(per_attempt_timeout, TcpStream::connect(&ep_clone)).await
+                match tokio::time::timeout(per_attempt_timeout, TcpStream::connect(&ep)).await
                 {
                     Ok(Ok(stream)) => {
                         let _ = stream.set_nodelay(true);
-                        Ok((ep_clone, stream))
+                        Ok((ep, stream))
                     }
-                    Ok(Err(e)) => Err(format!("{ep_clone} ({e})")),
-                    Err(_) => Err(format!("{ep_clone} (timeout)")),
+                    Ok(Err(e)) => Err(format!("{ep} ({e})")),
+                    Err(_) => Err(format!("{ep} (timeout)")),
                 }
             });
         }
@@ -637,12 +656,12 @@ impl LanControlClient {
             st.last_error = None;
         });
 
-        let mut candidate_endpoints = parsed.lan_endpoints.clone();
+        let mut candidate_endpoints = merge_endpoints(None, &parsed.lan_endpoints, &[]);
 
         // Give iOS enough headroom for the first-launch Local Network permission dialog while
         // still succeeding in ~10ms when the LAN route is already permitted.
         let mut connected = Self::connect_best_endpoint_with_timeout(
-            &parsed.lan_endpoints,
+            &candidate_endpoints,
             Duration::from_millis(8000),
         )
         .await;
@@ -653,7 +672,7 @@ impl LanControlClient {
         if connected.is_err() {
             tokio::time::sleep(Duration::from_millis(900)).await;
             let retry = Self::connect_best_endpoint_with_timeout(
-                &parsed.lan_endpoints,
+                &candidate_endpoints,
                 Duration::from_millis(4000),
             )
             .await;
@@ -667,9 +686,10 @@ impl LanControlClient {
                     .into_iter()
                     .find(|h| h.host_pubkey_b64 == parsed.host_pubkey_b64)
                 {
-                    candidate_endpoints = merge_endpoints(None, &matched.endpoints, &candidate_endpoints);
+                    let valid_mdns = merge_endpoints(None, &matched.endpoints, &[]);
+                    candidate_endpoints = merge_endpoints(None, &valid_mdns, &candidate_endpoints);
                     if let Ok(found) = Self::connect_best_endpoint_with_timeout(
-                        &matched.endpoints,
+                        &valid_mdns,
                         Duration::from_millis(4000),
                     )
                     .await
@@ -716,22 +736,29 @@ impl LanControlClient {
         host_pubkey_b64: &str,
         dynamic_pin: &str,
     ) -> Result<MobileConnectionState, RemoteError> {
+        let trimmed = endpoint.trim();
+        if !is_valid_lan_endpoint(trimmed) {
+            return Err(RemoteError {
+                code: RemoteErrorCode::InvalidInput,
+                message: "Endpoint must be a valid private LAN IP:Port address".into(),
+            });
+        }
         self.stop_supervisor_only();
         self.reconnect.lock().user_disconnected = false;
-        let sock = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(endpoint))
+        let sock = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(trimmed))
             .await
             .map_err(|_| RemoteError {
                 code: RemoteErrorCode::HostOffline,
-                message: format!("Timed out connecting to LAN host {endpoint}"),
+                message: format!("Timed out connecting to LAN host {trimmed}"),
             })?
             .map_err(|e| RemoteError {
                 code: RemoteErrorCode::HostOffline,
-                message: format!("Failed to reach LAN host {endpoint}: {e}"),
+                message: format!("Failed to reach LAN host {trimmed}: {e}"),
             })?;
         let _ = sock.set_nodelay(true);
         self.start_pairing_on_stream(
-            endpoint,
-            vec![endpoint.to_owned()],
+            trimmed,
+            vec![trimmed.to_owned()],
             sock,
             host_pubkey_b64,
             None,
@@ -773,6 +800,8 @@ impl LanControlClient {
             st.last_error = None;
             st.connection_generation
         };
+        self.generation_tx.send_replace(gen);
+        let mut gen_rx = self.generation_tx.subscribe();
         (self.on_state)(self.state());
 
         let fail_connecting = |err: RemoteError| -> RemoteError {
@@ -785,12 +814,27 @@ impl LanControlClient {
             err
         };
 
-        let mut ws = connect_ws(sock, endpoint).await.map_err(|e| {
-            fail_connecting(RemoteError {
-                code: RemoteErrorCode::HostOffline,
-                message: e.to_string(),
-            })
-        })?;
+        let cancelled_err = || RemoteError {
+            code: RemoteErrorCode::ConnectionReplaced,
+            message: "Pairing cancelled".into(),
+        };
+
+        let mut ws = tokio::select! {
+            _ = wait_for_gen_superseded(&mut gen_rx, gen) => return Err(cancelled_err()),
+            res = tokio::time::timeout(self.config.write_timeout, connect_ws(sock, endpoint)) => {
+                match res {
+                    Ok(Ok(ws)) => ws,
+                    Ok(Err(e)) => return Err(fail_connecting(RemoteError {
+                        code: RemoteErrorCode::HostOffline,
+                        message: e.to_string(),
+                    })),
+                    Err(_) => return Err(fail_connecting(RemoteError {
+                        code: RemoteErrorCode::HostOffline,
+                        message: "Timed out during WebSocket upgrade".into(),
+                    })),
+                }
+            }
+        };
 
         let hello_bytes = serde_json::to_vec(&HandshakeClientPayload::Pair {
             protocol_version: PROTOCOL_VERSION,
@@ -819,18 +863,38 @@ impl LanControlClient {
                 message: e.to_string(),
             })
         })?;
-        ws.write_binary(&msg1).await.map_err(|e| {
-            fail_connecting(RemoteError {
-                code: RemoteErrorCode::HostOffline,
-                message: e.to_string(),
-            })
-        })?;
-        let msg2 = ws.read_binary().await.map_err(|e| {
-            fail_connecting(RemoteError {
-                code: RemoteErrorCode::HostOffline,
-                message: e.to_string(),
-            })
-        })?;
+        tokio::select! {
+            _ = wait_for_gen_superseded(&mut gen_rx, gen) => return Err(cancelled_err()),
+            res = tokio::time::timeout(self.config.write_timeout, ws.write_binary(&msg1)) => {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(fail_connecting(RemoteError {
+                        code: RemoteErrorCode::HostOffline,
+                        message: e.to_string(),
+                    })),
+                    Err(_) => return Err(fail_connecting(RemoteError {
+                        code: RemoteErrorCode::HostOffline,
+                        message: "Timed out writing Noise IK handshake message".into(),
+                    })),
+                }
+            }
+        }
+        let msg2 = tokio::select! {
+            _ = wait_for_gen_superseded(&mut gen_rx, gen) => return Err(cancelled_err()),
+            res = tokio::time::timeout(self.config.write_timeout, ws.read_binary_limited(MAX_HANDSHAKE_REPLY_BYTES)) => {
+                match res {
+                    Ok(Ok(m)) => m,
+                    Ok(Err(e)) => return Err(fail_connecting(RemoteError {
+                        code: RemoteErrorCode::HostOffline,
+                        message: e.to_string(),
+                    })),
+                    Err(_) => return Err(fail_connecting(RemoteError {
+                        code: RemoteErrorCode::HostOffline,
+                        message: "Timed out reading Desktop Noise IK reply".into(),
+                    })),
+                }
+            }
+        };
         let (transport, _) = init.finish(&msg2).map_err(|e| {
             fail_connecting(RemoteError {
                 code: RemoteErrorCode::IdentityChanged,
@@ -844,42 +908,71 @@ impl LanControlClient {
             noise: transport,
         };
 
-        let server_hello: HandshakeServerPayload = enc.recv_json().await.map_err(|e| {
-            fail_connecting(RemoteError {
-                code: RemoteErrorCode::HostOffline,
-                message: e.to_string(),
-            })
-        })?;
+        let server_hello: HandshakeServerPayload = tokio::select! {
+            _ = wait_for_gen_superseded(&mut gen_rx, gen) => return Err(cancelled_err()),
+            res = tokio::time::timeout(self.config.write_timeout, enc.recv_json()) => {
+                match res {
+                    Ok(Ok(h)) => h,
+                    Ok(Err(e)) => return Err(fail_connecting(RemoteError {
+                        code: RemoteErrorCode::HostOffline,
+                        message: e.to_string(),
+                    })),
+                    Err(_) => return Err(fail_connecting(RemoteError {
+                        code: RemoteErrorCode::HostOffline,
+                        message: "Timed out waiting for Desktop pairing status".into(),
+                    })),
+                }
+            }
+        };
+
+        if !self.is_gen_still_active(gen) {
+            return Err(cancelled_err());
+        }
 
         let host_ref = match server_hello {
             HandshakeServerPayload::PairingPending { host, .. } => host,
             HandshakeServerPayload::Rejected { error } => {
                 self.update_state(|st| {
-                    st.phase = MobileLinkPhase::Offline;
-                    st.last_error = Some(error.clone());
+                    if st.connection_generation == gen {
+                        st.phase = MobileLinkPhase::Offline;
+                        st.last_error = Some(error.clone());
+                    }
                 });
                 return Err(error);
             }
             _ => {
-                return Err(RemoteError {
+                return Err(fail_connecting(RemoteError {
                     code: RemoteErrorCode::Internal,
                     message: "unexpected server handshake state".into(),
-                });
+                }));
             }
         };
 
         self.update_state(|st| {
-            st.phase = MobileLinkPhase::PairingPending;
-            st.host = Some(host_ref.clone());
-            st.active_endpoint = Some(endpoint.to_owned());
-            st.sas_code = Some(sas_code.clone());
+            if st.connection_generation == gen {
+                st.phase = MobileLinkPhase::PairingPending;
+                st.host = Some(host_ref.clone());
+                st.active_endpoint = Some(endpoint.to_owned());
+                st.sas_code = Some(sas_code.clone());
+            }
         });
 
         // Wait asynchronously for Desktop confirmation while returning SAS state immediately!
         let client = Arc::clone(self);
         let endpoint_owned = endpoint.to_owned();
+        let safe_candidates = merge_endpoints(Some(&endpoint_owned), &candidate_endpoints, &[]);
         tokio::spawn(async move {
-            match enc.recv_json::<WireFrame>().await {
+            let decision = tokio::select! {
+                _ = wait_for_gen_superseded(&mut gen_rx, gen) => {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), enc.ws.write_close()).await;
+                    return;
+                }
+                frame = enc.recv_json::<WireFrame>() => frame,
+            };
+            if !client.is_gen_still_active(gen) {
+                return;
+            }
+            match decision {
                 Ok(WireFrame::PairingDecision {
                     approved: true,
                     device_id: Some(device_id),
@@ -893,7 +986,7 @@ impl LanControlClient {
                             device_id,
                             host_ref,
                             endpoint_owned,
-                            candidate_endpoints,
+                            safe_candidates,
                             server_epoch,
                         )
                         .await;
@@ -910,19 +1003,14 @@ impl LanControlClient {
                 _ => {
                     // Socket dropped while awaiting Desktop confirmation (e.g. brief iOS backgrounding).
                     // If Desktop already confirmed our device, a pinned `Connect` handshake will succeed!
-                    let still_current = client.state.lock().connection_generation == gen;
-                    if still_current {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                        if client.state.lock().connection_generation == gen
+                    if client.is_gen_still_active(gen) {
+                        tokio::select! {
+                            _ = wait_for_gen_superseded(&mut gen_rx, gen) => return,
+                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        }
+                        if client.is_gen_still_active(gen)
                             && client
-                                .connect_pinned(
-                                    host_ref,
-                                    &merge_endpoints(
-                                        Some(&endpoint_owned),
-                                        &candidate_endpoints,
-                                        &[],
-                                    ),
-                                )
+                                .connect_pinned(host_ref, &safe_candidates)
                                 .await
                                 .is_ok()
                         {
@@ -1004,31 +1092,42 @@ impl LanControlClient {
             }
             st.connection_generation
         };
+        self.generation_tx.send_replace(gen);
+        let mut gen_rx = self.generation_tx.subscribe();
         (self.on_state)(self.state());
 
-        let mut known_endpoints = cached_endpoints.to_vec();
+        let cancelled_err = || RemoteError {
+            code: RemoteErrorCode::ConnectionReplaced,
+            message: "Connection attempt cancelled".into(),
+        };
+
+        let mut known_endpoints = merge_endpoints(None, cached_endpoints, &[]);
         let connect_timeout = if from_supervisor {
             Duration::from_millis(2500)
         } else {
             Duration::from_millis(3000)
         };
-        let mut connected =
-            Self::connect_best_endpoint_with_timeout(&known_endpoints, connect_timeout)
-                .await
-                .ok();
+        let mut connected = tokio::select! {
+            _ = wait_for_gen_superseded(&mut gen_rx, gen) => return Err(cancelled_err()),
+            res = Self::connect_best_endpoint_with_timeout(&known_endpoints, connect_timeout) => res.ok(),
+        };
         if connected.is_none() && allow_mdns_fallback {
             // DHCP IP drift / Desktop port change auto-recovery: targeted mDNS filtered by host key tag.
             let tag = pubkey_short_tag(&host_pk);
-            let discovered = discover_lan_hosts(Duration::from_millis(1200), Some(tag)).await;
+            let discovered = tokio::select! {
+                _ = wait_for_gen_superseded(&mut gen_rx, gen) => return Err(cancelled_err()),
+                res = discover_lan_hosts(Duration::from_millis(1200), Some(tag)) => res,
+            };
             if let Some(matched) = discovered
                 .into_iter()
                 .find(|h| h.host_pubkey_b64 == host.host_pubkey_b64)
             {
-                known_endpoints = merge_endpoints(None, &matched.endpoints, &known_endpoints);
-                connected =
-                    Self::connect_best_endpoint_with_timeout(&matched.endpoints, connect_timeout)
-                        .await
-                        .ok();
+                let valid_mdns = merge_endpoints(None, &matched.endpoints, &[]);
+                known_endpoints = merge_endpoints(None, &valid_mdns, &known_endpoints);
+                connected = tokio::select! {
+                    _ = wait_for_gen_superseded(&mut gen_rx, gen) => return Err(cancelled_err()),
+                    res = Self::connect_best_endpoint_with_timeout(&valid_mdns, connect_timeout) => res.ok(),
+                };
             }
         }
 
@@ -1069,30 +1168,30 @@ impl LanControlClient {
             }
         };
 
-        let mut ws = match tokio::time::timeout(
-            self.config.write_timeout,
-            connect_ws(sock, &endpoint),
-        )
-        .await
-        {
-            Ok(Ok(ws)) => ws,
-            Ok(Err(e)) => {
-                return Err(fail_attempt(
-                    RemoteError {
-                        code: RemoteErrorCode::HostOffline,
-                        message: e.to_string(),
-                    },
-                    false,
-                ));
-            }
-            Err(_) => {
-                return Err(fail_attempt(
-                    RemoteError {
-                        code: RemoteErrorCode::HostOffline,
-                        message: "Timed out during WebSocket upgrade".into(),
-                    },
-                    false,
-                ));
+        let mut ws = tokio::select! {
+            _ = wait_for_gen_superseded(&mut gen_rx, gen) => return Err(cancelled_err()),
+            res = tokio::time::timeout(self.config.write_timeout, connect_ws(sock, &endpoint)) => {
+                match res {
+                    Ok(Ok(ws)) => ws,
+                    Ok(Err(e)) => {
+                        return Err(fail_attempt(
+                            RemoteError {
+                                code: RemoteErrorCode::HostOffline,
+                                message: e.to_string(),
+                            },
+                            false,
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(fail_attempt(
+                            RemoteError {
+                                code: RemoteErrorCode::HostOffline,
+                                message: "Timed out during WebSocket upgrade".into(),
+                            },
+                            false,
+                        ));
+                    }
+                }
             }
         };
 
@@ -1130,10 +1229,11 @@ impl LanControlClient {
                 false,
             )
         })?;
-        if !matches!(
-            tokio::time::timeout(self.config.write_timeout, ws.write_binary(&msg1)).await,
-            Ok(Ok(()))
-        ) {
+        let write_ok = tokio::select! {
+            _ = wait_for_gen_superseded(&mut gen_rx, gen) => return Err(cancelled_err()),
+            res = tokio::time::timeout(self.config.write_timeout, ws.write_binary(&msg1)) => res,
+        };
+        if !matches!(write_ok, Ok(Ok(()))) {
             return Err(fail_attempt(
                 RemoteError {
                     code: RemoteErrorCode::HostOffline,
@@ -1142,25 +1242,30 @@ impl LanControlClient {
                 false,
             ));
         }
-        let msg2 = match tokio::time::timeout(self.config.write_timeout, ws.read_binary()).await {
-            Ok(Ok(m)) => m,
-            Ok(Err(e)) => {
-                return Err(fail_attempt(
-                    RemoteError {
-                        code: RemoteErrorCode::HostOffline,
-                        message: e.to_string(),
-                    },
-                    false,
-                ));
-            }
-            Err(_) => {
-                return Err(fail_attempt(
-                    RemoteError {
-                        code: RemoteErrorCode::HostOffline,
-                        message: "Timed out waiting for Desktop Noise IK reply".into(),
-                    },
-                    false,
-                ));
+        let msg2 = tokio::select! {
+            _ = wait_for_gen_superseded(&mut gen_rx, gen) => return Err(cancelled_err()),
+            res = tokio::time::timeout(self.config.write_timeout, ws.read_binary_limited(MAX_HANDSHAKE_REPLY_BYTES)) => {
+                match res {
+                    Ok(Ok(m)) => m,
+                    Ok(Err(e)) => {
+                        return Err(fail_attempt(
+                            RemoteError {
+                                code: RemoteErrorCode::HostOffline,
+                                message: e.to_string(),
+                            },
+                            false,
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(fail_attempt(
+                            RemoteError {
+                                code: RemoteErrorCode::HostOffline,
+                                message: "Timed out waiting for Desktop Noise IK reply".into(),
+                            },
+                            false,
+                        ));
+                    }
+                }
             }
         };
         let (transport, _) = init.finish(&msg2).map_err(|e| {
@@ -1177,28 +1282,32 @@ impl LanControlClient {
             ws,
             noise: transport,
         };
-        let server_hello =
-            match tokio::time::timeout(self.config.write_timeout, enc.recv_json::<HandshakeServerPayload>()).await {
-                Ok(Ok(h)) => h,
-                Ok(Err(e)) => {
-                    return Err(fail_attempt(
-                        RemoteError {
-                            code: RemoteErrorCode::HostOffline,
-                            message: e.to_string(),
-                        },
-                        false,
-                    ));
+        let server_hello = tokio::select! {
+            _ = wait_for_gen_superseded(&mut gen_rx, gen) => return Err(cancelled_err()),
+            res = tokio::time::timeout(self.config.write_timeout, enc.recv_json::<HandshakeServerPayload>()) => {
+                match res {
+                    Ok(Ok(h)) => h,
+                    Ok(Err(e)) => {
+                        return Err(fail_attempt(
+                            RemoteError {
+                                code: RemoteErrorCode::HostOffline,
+                                message: e.to_string(),
+                            },
+                            false,
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(fail_attempt(
+                            RemoteError {
+                                code: RemoteErrorCode::HostOffline,
+                                message: "Timed out awaiting Desktop authentication status".into(),
+                            },
+                            false,
+                        ));
+                    }
                 }
-                Err(_) => {
-                    return Err(fail_attempt(
-                        RemoteError {
-                            code: RemoteErrorCode::HostOffline,
-                            message: "Timed out awaiting Desktop authentication status".into(),
-                        },
-                        false,
-                    ));
-                }
-            };
+            }
+        };
 
         match server_hello {
             HandshakeServerPayload::Authenticated {
@@ -1252,15 +1361,22 @@ impl LanControlClient {
         known_endpoints: Vec<String>,
         server_epoch: Option<String>,
     ) -> bool {
+        if !self.is_gen_still_active(gen) {
+            return false;
+        }
+        let mut gen_rx = self.generation_tx.subscribe();
         let activate_started = Instant::now();
-        let send_res = tokio::time::timeout(
-            self.config.write_timeout,
-            enc.send_json(&WireFrame::Activate {
-                protocol_version: PROTOCOL_VERSION,
-                connection_generation: gen,
-            }),
-        )
-        .await;
+        let activate_frame = WireFrame::Activate {
+            protocol_version: PROTOCOL_VERSION,
+            connection_generation: gen,
+        };
+        let send_res = tokio::select! {
+            _ = wait_for_gen_superseded(&mut gen_rx, gen) => return false,
+            res = tokio::time::timeout(
+                self.config.write_timeout,
+                enc.send_json(&activate_frame),
+            ) => res,
+        };
         if !matches!(send_res, Ok(Ok(()))) {
             self.update_state(|st| {
                 if st.connection_generation == gen {
@@ -1277,44 +1393,44 @@ impl LanControlClient {
             });
             return false;
         }
-        let activated_cursor = match tokio::time::timeout(
-            self.config.write_timeout,
-            enc.recv_json::<WireFrame>(),
-        )
-        .await
-        {
-            Ok(Ok(WireFrame::Activated { cursor, .. })) => cursor,
-            Ok(Ok(_)) => {
-                self.update_state(|st| {
-                    if st.connection_generation == gen {
-                        st.phase = MobileLinkPhase::Offline;
-                        st.link_ready = false;
-                        st.control_ready = false;
-                        st.latency_ms = None;
-                        st.sas_code = None;
-                        st.last_error = Some(RemoteError {
-                            code: RemoteErrorCode::Internal,
-                            message: "Unexpected wire frame while activating LAN session".into(),
+        let activated_cursor = tokio::select! {
+            _ = wait_for_gen_superseded(&mut gen_rx, gen) => return false,
+            res = tokio::time::timeout(self.config.write_timeout, enc.recv_json::<WireFrame>()) => {
+                match res {
+                    Ok(Ok(WireFrame::Activated { cursor, .. })) => cursor,
+                    Ok(Ok(_)) => {
+                        self.update_state(|st| {
+                            if st.connection_generation == gen {
+                                st.phase = MobileLinkPhase::Offline;
+                                st.link_ready = false;
+                                st.control_ready = false;
+                                st.latency_ms = None;
+                                st.sas_code = None;
+                                st.last_error = Some(RemoteError {
+                                    code: RemoteErrorCode::Internal,
+                                    message: "Unexpected wire frame while activating LAN session".into(),
+                                });
+                            }
                         });
+                        return false;
                     }
-                });
-                return false;
-            }
-            _ => {
-                self.update_state(|st| {
-                    if st.connection_generation == gen {
-                        st.phase = MobileLinkPhase::Offline;
-                        st.link_ready = false;
-                        st.control_ready = false;
-                        st.latency_ms = None;
-                        st.sas_code = None;
-                        st.last_error = Some(RemoteError {
-                            code: RemoteErrorCode::HostOffline,
-                            message: "LAN session activation failed".into(),
+                    _ => {
+                        self.update_state(|st| {
+                            if st.connection_generation == gen {
+                                st.phase = MobileLinkPhase::Offline;
+                                st.link_ready = false;
+                                st.control_ready = false;
+                                st.latency_ms = None;
+                                st.sas_code = None;
+                                st.last_error = Some(RemoteError {
+                                    code: RemoteErrorCode::HostOffline,
+                                    message: "LAN session activation failed".into(),
+                                });
+                            }
                         });
+                        return false;
                     }
-                });
-                return false;
+                }
             }
         };
         let initial_rtt_ms = u32::try_from(activate_started.elapsed().as_millis().max(1))
@@ -1326,27 +1442,41 @@ impl LanControlClient {
         let pending_rpcs: Arc<Mutex<HashMap<String, oneshot::Sender<ControlResponse>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
-        {
-            let mut active = self.active.lock();
-            if let Some(old) = active.replace(ActiveTransport {
-                generation: gen,
-                outbound_tx,
-                probe_tx,
-                pending_rpcs: Arc::clone(&pending_rpcs),
-                close_tx,
-            }) {
-                let _ = old.close_tx.send(true);
-            }
-        }
+        // Atomically verify generation & user_disconnected under strict lock order
+        // (`reconnect -> state -> active`) BEFORE installing transport or persisting pinned host!
+        let installed = {
+            let mut rc = self.reconnect.lock();
+            let mut st = self.state.lock();
+            if rc.user_disconnected || st.connection_generation != gen {
+                None
+            } else {
+                {
+                    let mut active = self.active.lock();
+                    if let Some(old) = active.replace(ActiveTransport {
+                        generation: gen,
+                        outbound_tx,
+                        probe_tx,
+                        pending_rpcs: Arc::clone(&pending_rpcs),
+                        close_tx,
+                    }) {
+                        let _ = old.close_tx.send(true);
+                    }
+                }
+                let existing = rc
+                    .pinned
+                    .as_ref()
+                    .filter(|p| p.host.host_pubkey_b64 == host.host_pubkey_b64)
+                    .map(|p| p.endpoints.as_slice())
+                    .unwrap_or(&[]);
+                let endpoints = merge_endpoints(Some(&endpoint), &known_endpoints, existing);
+                let target = PinnedHostTarget {
+                    host: host.clone(),
+                    endpoints,
+                };
+                rc.pinned = Some(target.clone());
 
-        // Persist verified host + active/candidate endpoints so auto-reconnect & cold restarts
-        // always have fresh endpoints.
-        self.save_pinned_target(host.clone(), Some(&endpoint), &known_endpoints);
-
-        // Link is ready; keep `control_ready = false` (Resyncing) until `session.bootstrap`
-        // or `session.resume` converges!
-        self.update_state(|st| {
-            if st.connection_generation == gen {
+                // Link is ready; keep `control_ready = false` (Resyncing) until `session.bootstrap`
+                // or `session.resume` converges!
                 st.phase = MobileLinkPhase::Resyncing;
                 st.link_ready = true;
                 st.control_ready = false;
@@ -1360,8 +1490,16 @@ impl LanControlClient {
                 st.reconnect_attempt = 0;
                 st.sas_code = None;
                 st.last_error = None;
+                Some((target, st.clone()))
             }
-        });
+        };
+        let Some((pinned_target, state_snap)) = installed else {
+            let _ = tokio::time::timeout(Duration::from_millis(200), enc.ws.write_close()).await;
+            return false;
+        };
+
+        (self.on_pinned_change)(Some(pinned_target));
+        (self.on_state)(state_snap);
 
         let client = Arc::clone(self);
         let config = self.config;
@@ -1376,8 +1514,8 @@ impl LanControlClient {
 
             loop {
                 tokio::select! {
-                    _ = close_rx.changed() => {
-                        if *close_rx.borrow() {
+                    res = close_rx.changed() => {
+                        if res.is_err() || *close_rx.borrow() {
                             explicit_close = true;
                             let _ = tokio::time::timeout(
                                 Duration::from_millis(500),
@@ -1514,12 +1652,23 @@ impl LanControlClient {
                                     ev.payload,
                                     ollie_control_protocol::ControlEventPayload::DeviceRevoked { .. }
                                 );
+                                let needs_resync = matches!(
+                                    ev.payload,
+                                    ollie_control_protocol::ControlEventPayload::ScopeChanged {
+                                        resync_required: true,
+                                        ..
+                                    }
+                                );
                                 if is_revoked {
                                     client.clear_pinned_target_on_revoke();
                                 }
+                                if needs_resync {
+                                    client.resync_nonce.fetch_add(1, Ordering::SeqCst);
+                                }
                                 // Keep `last_cursor` strictly monotonic without spamming `ollie-mobile://state`
-                                // on every streaming `TurnDelta` frame (only emit state transition on revoke!).
-                                let revoked_snap = {
+                                // on every streaming `TurnDelta` frame (emit state transitions on revoke
+                                // or ScopeChanged { resync_required: true }!).
+                                let state_transition = {
                                     let mut st = client.state.lock();
                                     if st.connection_generation == gen {
                                         if ev.cursor > st.last_cursor {
@@ -1533,6 +1682,10 @@ impl LanControlClient {
                                             st.reconnecting = false;
                                             st.reconnect_attempt = 0;
                                             Some(st.clone())
+                                        } else if needs_resync {
+                                            st.control_ready = false;
+                                            st.phase = MobileLinkPhase::Resyncing;
+                                            Some(st.clone())
                                         } else {
                                             None
                                         }
@@ -1541,7 +1694,7 @@ impl LanControlClient {
                                     }
                                 };
                                 (client.on_event)(*ev);
-                                if let Some(snap) = revoked_snap {
+                                if let Some(snap) = state_transition {
                                     (client.on_state)(snap);
                                 }
                                 if is_revoked {
@@ -1605,41 +1758,41 @@ impl LanControlClient {
 
     /// Explicitly disconnect by user action and stop the automatic reconnect supervisor.
     pub fn disconnect(&self) {
-        {
+        let (new_gen, snap) = {
             let mut rc = self.reconnect.lock();
             rc.user_disconnected = true;
             rc.supervisor_epoch = rc.supervisor_epoch.wrapping_add(1);
             rc.supervisor_running = false;
-        }
-        self.immediate_reconnect.store(false, Ordering::SeqCst);
-        self.reconnect_wake.notify_waiters();
-        self.close_active_transport();
-        self.update_state(|st| {
+            let mut st = self.state.lock();
+            st.connection_generation += 1;
             st.link_ready = false;
             st.control_ready = false;
             st.latency_ms = None;
             st.reconnecting = false;
             st.reconnect_attempt = 0;
+            st.sas_code = None;
             if st.phase != MobileLinkPhase::Unpaired && st.phase != MobileLinkPhase::Revoked {
                 st.phase = MobileLinkPhase::Offline;
             }
-        });
+            (st.connection_generation, st.clone())
+        };
+        self.generation_tx.send_replace(new_gen);
+        self.immediate_reconnect.store(false, Ordering::SeqCst);
+        self.reconnect_wake.notify_waiters();
+        self.close_active_transport();
+        (self.on_state)(snap);
     }
 
     /// Forget the saved pinned Desktop host on disk, stop any reconnect supervisor, and return to `Unpaired`.
     pub fn forget_pinned_host(&self) {
-        {
+        let (new_gen, snap) = {
             let mut rc = self.reconnect.lock();
             rc.user_disconnected = true;
             rc.pinned = None;
             rc.supervisor_epoch = rc.supervisor_epoch.wrapping_add(1);
             rc.supervisor_running = false;
-        }
-        self.immediate_reconnect.store(false, Ordering::SeqCst);
-        self.reconnect_wake.notify_waiters();
-        self.close_active_transport();
-        (self.on_pinned_change)(None);
-        self.update_state(|st| {
+            let mut st = self.state.lock();
+            st.connection_generation += 1;
             st.phase = MobileLinkPhase::Unpaired;
             st.link_ready = false;
             st.control_ready = false;
@@ -1652,7 +1805,14 @@ impl LanControlClient {
             st.reconnect_attempt = 0;
             st.sas_code = None;
             st.last_error = None;
-        });
+            (st.connection_generation, st.clone())
+        };
+        self.generation_tx.send_replace(new_gen);
+        self.immediate_reconnect.store(false, Ordering::SeqCst);
+        self.reconnect_wake.notify_waiters();
+        self.close_active_transport();
+        (self.on_pinned_change)(None);
+        (self.on_state)(snap);
     }
 
     /// Execute a whitelisted Remote API call.
@@ -1662,11 +1822,11 @@ impl LanControlClient {
         request_id: String,
         payload: RemoteRequestPayload,
     ) -> Result<ControlResponse, RemoteError> {
+        // Strictly ONLY `SessionBootstrap` and `SessionResume` satisfy resync and unlock
+        // `control_ready = true` / `MobileLinkPhase::Ready`.
         let is_sync_read = matches!(
             payload,
-            RemoteRequestPayload::SessionBootstrap
-                | RemoteRequestPayload::SessionResume { .. }
-                | RemoteRequestPayload::DevicesSelfStatus
+            RemoteRequestPayload::SessionBootstrap | RemoteRequestPayload::SessionResume { .. }
         );
         {
             let st = self.state.lock();
@@ -1683,6 +1843,12 @@ impl LanControlClient {
                 });
             }
         }
+
+        let sync_nonce_before = if is_sync_read {
+            self.resync_nonce.load(Ordering::SeqCst)
+        } else {
+            0
+        };
 
         let (outbound_tx, pending_rpcs, gen) = {
             let active = self.active.lock();
@@ -1727,7 +1893,8 @@ impl LanControlClient {
                 message: "Request cancelled by link drop".into(),
             })?;
 
-        // Converged bootstrap/resume unlocks the `control_ready` write gate for this generation!
+        // Converged bootstrap/resume unlocks the `control_ready` write gate for this generation,
+        // unless a `ScopeChanged { resync_required: true }` invalidated the snapshot in flight!
         if is_sync_read && resp.ok {
             let resp_cursor = resp
                 .result
@@ -1735,7 +1902,10 @@ impl LanControlClient {
                 .and_then(|v| v.get("cursor"))
                 .and_then(|c| c.as_u64());
             self.update_state(|st| {
-                if st.connection_generation == gen && st.link_ready {
+                if st.connection_generation == gen
+                    && st.link_ready
+                    && self.resync_nonce.load(Ordering::SeqCst) == sync_nonce_before
+                {
                     st.control_ready = true;
                     st.phase = MobileLinkPhase::Ready;
                     st.reconnecting = false;
@@ -2577,5 +2747,266 @@ mod tests {
         let after_forget = client.state();
         assert_eq!(after_forget.phase, MobileLinkPhase::Unpaired);
         assert!(after_forget.host.is_none());
+    }
+
+    #[tokio::test]
+    async fn devices_self_status_does_not_unlock_control_ready_and_scope_changed_relocks_gate() {
+        use ollie_control_protocol::ControlEventPayload;
+
+        let host_kp = StaticKeypair::generate().unwrap();
+        let phone_kp = StaticKeypair::generate().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_ref = OllieHostRef {
+            host_pubkey_b64: host_kp.public_key_b64(),
+            fingerprint: host_kp.fingerprint(),
+            display_name: "Mock Mac".into(),
+        };
+
+        let (send_scope_tx, send_scope_rx) = oneshot::channel::<()>();
+        let host_for_srv = host_kp.clone();
+        let ref_for_srv = host_ref.clone();
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut enc = accept_authenticated_mock(sock, &host_for_srv, ref_for_srv, 10).await;
+
+            // 1. Answer SessionBootstrap
+            if let WireFrame::Request(req) = enc.recv_json::<WireFrame>().await.unwrap() {
+                assert!(matches!(req.payload, RemoteRequestPayload::SessionBootstrap));
+                enc.send_json(&WireFrame::Response(ControlResponse::ok(
+                    req.request_id,
+                    serde_json::json!({ "cursor": 10 }),
+                )))
+                .await
+                .unwrap();
+            }
+
+            // Wait until client has transitioned to Ready before pushing ScopeChanged
+            let _ = send_scope_rx.await;
+
+            // 2. Push ScopeChanged { resync_required: true }
+            enc.send_json(&WireFrame::Event(Box::new(SequencedControlEvent {
+                server_epoch: "epoch-1".into(),
+                cursor: 11,
+                auth_version: 2,
+                payload: ControlEventPayload::ScopeChanged {
+                    auth_version: 2,
+                    resync_required: true,
+                },
+            })))
+            .await
+            .unwrap();
+
+            // 3. Answer second SessionBootstrap after resync
+            if let WireFrame::Request(req) = enc.recv_json::<WireFrame>().await.unwrap() {
+                assert!(matches!(req.payload, RemoteRequestPayload::SessionBootstrap));
+                enc.send_json(&WireFrame::Response(ControlResponse::ok(
+                    req.request_id,
+                    serde_json::json!({ "cursor": 11 }),
+                )))
+                .await
+                .unwrap();
+            }
+            let _ = enc.recv_json::<WireFrame>().await;
+        });
+
+        let (resync_tx, resync_rx) = oneshot::channel::<MobileConnectionState>();
+        let resync_tx = Arc::new(Mutex::new(Some(resync_tx)));
+        let ready_once = Arc::new(AtomicBool::new(false));
+        let resync_cb = Arc::clone(&resync_tx);
+        let ready_cb = Arc::clone(&ready_once);
+
+        let client = LanControlClient::new(
+            phone_kp,
+            MobilePlatform::Ios,
+            "Test iPhone".into(),
+            Arc::new(|_| {}),
+            Arc::new(move |st| {
+                if st.phase == MobileLinkPhase::Ready {
+                    ready_cb.store(true, Ordering::SeqCst);
+                } else if ready_cb.load(Ordering::SeqCst)
+                    && st.phase == MobileLinkPhase::Resyncing
+                    && !st.control_ready
+                {
+                    if let Some(tx) = resync_cb.lock().take() {
+                        let _ = tx.send(st);
+                    }
+                }
+            }),
+        );
+
+        client
+            .connect_pinned(host_ref, &[addr.to_string()])
+            .await
+            .unwrap();
+
+        // DevicesSelfStatus must NOT bypass or unlock the control_ready gate before bootstrap!
+        let err = client
+            .call(
+                "req-status-early".into(),
+                RemoteRequestPayload::DevicesSelfStatus,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, RemoteErrorCode::ResyncRequired);
+        assert!(!client.state().control_ready);
+
+        // SessionBootstrap unlocks control_ready
+        client
+            .call("req-boot-1".into(), RemoteRequestPayload::SessionBootstrap)
+            .await
+            .unwrap();
+        assert!(client.state().control_ready);
+        assert_eq!(client.state().phase, MobileLinkPhase::Ready);
+
+        // Now trigger ScopeChanged { resync_required: true } from Desktop!
+        let _ = send_scope_tx.send(());
+
+        // Wait for ScopeChanged { resync_required: true } to re-lock control_ready!
+        let relocked = tokio::time::timeout(Duration::from_secs(2), resync_rx)
+            .await
+            .expect("ScopeChanged { resync_required: true } must reset phase to Resyncing")
+            .unwrap();
+        assert!(!relocked.control_ready);
+        assert_eq!(relocked.phase, MobileLinkPhase::Resyncing);
+
+        // Writes must be blocked again until resync completes
+        let err2 = client
+            .call(
+                "req-write-relocked".into(),
+                RemoteRequestPayload::MessagesSend {
+                    thread_id: "t1".into(),
+                    prompt: "blocked".into(),
+                    attachments: vec![],
+                    expected_history_epoch: None,
+                    expected_queue_revision: None,
+                    execution_mode: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err2.code, RemoteErrorCode::ResyncRequired);
+
+        // Re-bootstrap unlocks Ready again
+        client
+            .call("req-boot-2".into(), RemoteRequestPayload::SessionBootstrap)
+            .await
+            .unwrap();
+        assert!(client.state().control_ready);
+        assert_eq!(client.state().phase, MobileLinkPhase::Ready);
+
+        client.disconnect();
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forget_pinned_host_during_pairing_aborts_late_approval_without_persisting_host() {
+        use ollie_control_protocol::build_pairing_qr_uri;
+
+        let host_kp = StaticKeypair::generate().unwrap();
+        let phone_kp = StaticKeypair::generate().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_ref = OllieHostRef {
+            host_pubkey_b64: host_kp.public_key_b64(),
+            fingerprint: host_kp.fingerprint(),
+            display_name: "Mock Mac".into(),
+        };
+        let qr_uri = build_pairing_qr_uri(
+            "inv-cancel-1",
+            &host_kp.public_key_b64(),
+            "Mock Mac",
+            &[addr.to_string()],
+            "secret_128bit_token_value",
+        );
+
+        let (approve_tx, approve_rx) = oneshot::channel::<()>();
+        let host_for_srv = host_kp.clone();
+        let ref_for_srv = host_ref.clone();
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_ws(sock).await.unwrap();
+            let m1 = ws.read_binary().await.unwrap();
+            let accepted = NoiseResponder::new(&host_for_srv)
+                .unwrap()
+                .accept(&m1, b"ollie-v1")
+                .unwrap();
+            ws.write_binary(&accepted.reply_msg).await.unwrap();
+            let mut enc = EncryptedWsStream {
+                ws,
+                noise: accepted.transport,
+            };
+            enc.send_json(&HandshakeServerPayload::PairingPending {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: "preq-cancel".into(),
+                host: ref_for_srv,
+            })
+            .await
+            .unwrap();
+            let _ = approve_rx.await;
+            // Send a late approval after client already called forget_pinned_host()
+            let _ = enc
+                .send_json(&WireFrame::PairingDecision {
+                    approved: true,
+                    device_id: Some("mdev-late".into()),
+                    auth_version: Some(1),
+                    server_epoch: Some("epoch-late".into()),
+                    error: None,
+                })
+                .await;
+        });
+
+        let saved_any = Arc::new(AtomicBool::new(false));
+        let saved_cb = Arc::clone(&saved_any);
+        let client = LanControlClient::with_pinned_store(
+            phone_kp,
+            MobilePlatform::Ios,
+            "Test iPhone".into(),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+            Arc::new(move |target| {
+                if target.is_some() {
+                    saved_cb.store(true, Ordering::SeqCst);
+                }
+            }),
+        );
+
+        let pending = client.pair_with_qr(&qr_uri).await.unwrap();
+        assert_eq!(pending.phase, MobileLinkPhase::PairingPending);
+        let gen_before = pending.connection_generation;
+
+        // User cancels/forgets while pairing is pending!
+        client.forget_pinned_host();
+        assert!(client.state().connection_generation > gen_before);
+        assert_eq!(client.state().phase, MobileLinkPhase::Unpaired);
+
+        let _ = approve_tx.send(());
+        let _ = srv.await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        assert!(
+            !saved_any.load(Ordering::SeqCst),
+            "late approval after forget_pinned_host must NEVER persist pinned host"
+        );
+        assert_eq!(client.state().phase, MobileLinkPhase::Unpaired);
+        assert!(!client.state().link_ready);
+    }
+
+    #[test]
+    fn merge_endpoints_filters_public_ips_and_caps_at_max() {
+        let mut raw = vec![
+            "8.8.8.8:51820".to_owned(),
+            "0.0.0.0:51820".to_owned(),
+            "192.168.1.5:0".to_owned(),
+            "example.com:51820".to_owned(),
+        ];
+        for i in 1..=20u8 {
+            raw.push(format!("192.168.1.{i}:51820"));
+        }
+        let merged = merge_endpoints(Some("127.0.0.1:51820"), &raw, &[]);
+        assert_eq!(merged.len(), MAX_SAVED_ENDPOINTS);
+        assert_eq!(merged[0], "127.0.0.1:51820");
+        assert!(!merged.iter().any(|e| e.starts_with("8.8.8.8")));
+        assert!(!merged.iter().any(|e| e.starts_with("0.0.0.0")));
     }
 }

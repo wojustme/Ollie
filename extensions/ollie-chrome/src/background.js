@@ -50,6 +50,9 @@ const BADGE_TEXT_COLOR = "#ffffff";
 /** @type {chrome.runtime.Port | null} */
 let nativePort = null;
 
+/** @type {Promise<void> | null} */
+let connectPromise = null;
+
 /** @type {ReturnType<typeof setInterval> | null} */
 let heartbeatTimer = null;
 
@@ -226,24 +229,37 @@ async function broadcastState() {
 }
 
 /**
+ * Send one logical wire message over the active native port (auto-chunked > 512 KiB),
+ * reporting whether any frames were already written before a failure occurred.
+ * @param {import("./protocol.js").WireMessage} message
+ * @returns {{ ok: boolean; partial: boolean; error: string | null }}
+ */
+function sendWireMessageDetailed(message) {
+  if (!nativePort) {
+    return { ok: false, partial: false, error: "Native port is not connected" };
+  }
+  let sentFrames = 0;
+  try {
+    const frames = encodeWireMessages(message);
+    for (const frame of frames) {
+      nativePort.postMessage(frame);
+      sentFrames += 1;
+    }
+    return { ok: true, partial: false, error: null };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    lastError = errMsg;
+    return { ok: false, partial: sentFrames > 0, error: errMsg };
+  }
+}
+
+/**
  * Send one logical wire message over the active native port (auto-chunked > 512 KiB).
  * @param {import("./protocol.js").WireMessage} message
  * @returns {boolean}
  */
 function sendWireMessage(message) {
-  if (!nativePort) {
-    return false;
-  }
-  try {
-    const frames = encodeWireMessages(message);
-    for (const frame of frames) {
-      nativePort.postMessage(frame);
-    }
-    return true;
-  } catch (err) {
-    lastError = err instanceof Error ? err.message : String(err);
-    return false;
-  }
+  return sendWireMessageDetailed(message).ok;
 }
 
 function stopHeartbeat() {
@@ -302,10 +318,36 @@ async function disconnectNative(options) {
 
 /**
  * Connect to Ollie Desktop via Native Messaging if bridge is enabled and idle.
+ * Serialized via an in-flight `connectPromise` so concurrent cold-start triggers
+ * (`onStartup`, `onInstalled`, `onAlarm`, `popup:getState`, top-level) never
+ * spawn duplicate Native Messaging hosts or leak ports.
  * @param {{ force?: boolean }} [options]
  * @returns {Promise<void>}
  */
 async function connectNative(options = {}) {
+  if (connectPromise) {
+    if (!options.force) {
+      return connectPromise;
+    }
+    await connectPromise.catch(() => {});
+  }
+
+  const promise = connectNativeInner(options);
+  connectPromise = promise;
+  try {
+    await promise;
+  } finally {
+    if (connectPromise === promise) {
+      connectPromise = null;
+    }
+  }
+}
+
+/**
+ * @param {{ force?: boolean }} options
+ * @returns {Promise<void>}
+ */
+async function connectNativeInner(options) {
   await ensureSettingsLoaded();
   if (!bridgeEnabled) {
     connectionStatus = "disabled";
@@ -325,6 +367,13 @@ async function connectNative(options = {}) {
   reassembler.clear();
   await updateBadge();
   await broadcastState();
+
+  // Re-check in case settings were disabled while awaiting badge/state broadcast.
+  if (!bridgeEnabled) {
+    connectionStatus = "disabled";
+    await updateBadge();
+    return;
+  }
 
   /** @type {chrome.runtime.Port} */
   let port;
@@ -493,7 +542,41 @@ async function handleNativeFrame(port, rawMessage) {
           /** @type {Record<string, unknown>} */ (payload),
         );
         if (response && nativePort === port) {
-          sendWireMessage(createCdpMessage(response));
+          const sendResult = sendWireMessageDetailed(createCdpMessage(response));
+          if (!sendResult.ok && nativePort === port) {
+            if (sendResult.partial) {
+              // Partial chunk transmission corrupts reassembly; reset the port so
+              // ollie-browser fails pending CDP commands fast instead of hanging 30s.
+              await disconnectNative({
+                nextStatus: "disconnected",
+                error: sendResult.error ?? "Failed sending chunked CDP response",
+              });
+            } else if (typeof response.id === "number") {
+              /** @type {import("./cdp-router.js").CdpResponse} */
+              const compactError = {
+                id: response.id,
+                error: {
+                  code: -32000,
+                  message: `Failed sending CDP response: ${sendResult.error ?? "unknown error"}`,
+                },
+              };
+              if (response.sessionId) {
+                compactError.sessionId = response.sessionId;
+              }
+              const fallback = sendWireMessageDetailed(
+                createCdpMessage(compactError),
+              );
+              if (!fallback.ok && nativePort === port) {
+                await disconnectNative({
+                  nextStatus: "disconnected",
+                  error:
+                    fallback.error ??
+                    sendResult.error ??
+                    "Failed sending CDP error response",
+                });
+              }
+            }
+          }
         }
       }
       break;

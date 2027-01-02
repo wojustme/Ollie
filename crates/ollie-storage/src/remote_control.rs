@@ -7,8 +7,88 @@ use ollie_control_protocol::{
     ThreadQueueState,
 };
 use ollie_core::QueueEntry;
+use std::collections::HashMap;
 
 const REMOTE_SETTINGS_KEY: &str = "remote_control_settings";
+
+fn fail_closed_device_scope() -> DeviceScope {
+    DeviceScope {
+        all_local_projects: false,
+        all_online_ssh_projects: false,
+        project_ids: Vec::new(),
+        excluded_project_ids: Vec::new(),
+        allow_direct_chats: false,
+    }
+}
+
+fn fail_closed_device_capabilities() -> DeviceCapabilities {
+    DeviceCapabilities {
+        read: false,
+        send: false,
+        approve_once: false,
+        elevate_permissions: false,
+        answer: false,
+        control: false,
+        manage_threads: false,
+        workspace_actions: false,
+        upload_attachments: false,
+    }
+}
+
+fn validate_checked_queue_entry(thread_id: &str, entry: &QueueEntry) -> OllieResult<String> {
+    if thread_id.trim().is_empty() || thread_id.starts_with("__draft__:") {
+        return Err(OllieError::InvalidInput(
+            "checked queue operations require a materialized thread id".into(),
+        ));
+    }
+    let input = &entry.input;
+    if entry.request_id.trim().is_empty()
+        || input.thread_id != thread_id
+        || entry.uncertain
+        || input.edit_from_seq.is_some()
+        || input
+            .agent_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        || input.model_id.is_none()
+        || input.execution_mode.is_none()
+        || (input.prompt.trim().is_empty() && input.attachments.is_empty())
+    {
+        return Err(OllieError::InvalidInput(
+            "invalid queued message payload".into(),
+        ));
+    }
+    Ok(serde_json::to_string(entry)?)
+}
+
+fn read_thread_queue_state_conn(conn: &Connection, thread_id: &str) -> OllieResult<ThreadQueueState> {
+    let entries: Vec<QueueEntry> = {
+        let mut stmt = conn
+            .prepare("SELECT payload FROM pending_messages WHERE queue_key = ?1 ORDER BY position")
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map([thread_id], |row| row.get::<_, String>(0))
+            .map_err(storage_err)?;
+        rows.map(|r| Ok(serde_json::from_str(&r.map_err(storage_err)?)?))
+            .collect::<OllieResult<Vec<_>>>()?
+    };
+    let meta: Option<(i64, Option<String>, i64)> = conn
+        .query_row(
+            "SELECT paused, editing_by, revision FROM thread_queue_control WHERE thread_id = ?1",
+            [thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(storage_err)?;
+    let (paused, editing_by, revision) = meta.unwrap_or((0, None, 0));
+    Ok(ThreadQueueState {
+        thread_id: thread_id.to_owned(),
+        paused: paused != 0,
+        editing_by,
+        revision,
+        entries,
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRequestReceipt {
@@ -48,12 +128,33 @@ fn platform_from_str(raw: &str) -> MobilePlatform {
 }
 
 fn parse_device_row(row: &Row<'_>) -> rusqlite::Result<RemoteDeviceRecord> {
+    let device_id: String = row.get(0)?;
     let scope_json: String = row.get(5)?;
     let caps_json: String = row.get(6)?;
-    let scope: DeviceScope = serde_json::from_str(&scope_json).unwrap_or_default();
-    let capabilities: DeviceCapabilities = serde_json::from_str(&caps_json).unwrap_or_default();
+    let scope: DeviceScope = match serde_json::from_str(&scope_json) {
+        Ok(scope) => scope,
+        Err(err) => {
+            warn!(
+                device_id = %device_id,
+                error = %err,
+                "failed to deserialize remote_devices.scope_json; applying fail-closed empty scope"
+            );
+            fail_closed_device_scope()
+        }
+    };
+    let capabilities: DeviceCapabilities = match serde_json::from_str(&caps_json) {
+        Ok(capabilities) => capabilities,
+        Err(err) => {
+            warn!(
+                device_id = %device_id,
+                error = %err,
+                "failed to deserialize remote_devices.capabilities_json; applying fail-closed zero capabilities"
+            );
+            fail_closed_device_capabilities()
+        }
+    };
     Ok(RemoteDeviceRecord {
-        device_id: row.get(0)?,
+        device_id,
         device_pubkey_b64: row.get(1)?,
         device_fingerprint: row.get(2)?,
         display_name: row.get(3)?,
@@ -246,8 +347,18 @@ impl OllieStore {
         scope: Option<&DeviceScope>,
         capabilities: Option<&DeviceCapabilities>,
     ) -> OllieResult<RemoteDeviceRecord> {
-        let current = self
-            .get_remote_device(device_id)?
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(storage_err)?;
+        let current = tx
+            .query_row(
+                "SELECT device_id, device_pubkey_b64, device_fingerprint, display_name, platform,
+                        scope_json, capabilities_json, auth_version, created_at, last_seen_at, revoked_at
+                 FROM remote_devices WHERE device_id = ?1",
+                [device_id],
+                parse_device_row,
+            )
+            .optional()
+            .map_err(storage_err)?
             .ok_or_else(|| OllieError::NotFound(format!("remote device '{device_id}' not found")))?;
         if current.revoked_at.is_some() {
             return Err(OllieError::PermissionDenied(
@@ -264,17 +375,32 @@ impl OllieStore {
         let caps_json = serde_json::to_string(next_caps)?;
         let next_version = current.auth_version + 1;
 
-        let conn = self.conn.lock();
-        conn.execute(
-            "UPDATE remote_devices
-             SET display_name = ?2, scope_json = ?3, capabilities_json = ?4, auth_version = ?5
-             WHERE device_id = ?1 AND revoked_at IS NULL",
-            params![device_id, next_name, scope_json, caps_json, next_version],
-        )
-        .map_err(storage_err)?;
-        drop(conn);
-        self.get_remote_device(device_id)?
-            .ok_or_else(|| OllieError::NotFound(format!("remote device '{device_id}' not found")))
+        let affected = tx
+            .execute(
+                "UPDATE remote_devices
+                 SET display_name = ?2, scope_json = ?3, capabilities_json = ?4, auth_version = ?5
+                 WHERE device_id = ?1 AND revoked_at IS NULL",
+                params![device_id, next_name, scope_json, caps_json, next_version],
+            )
+            .map_err(storage_err)?;
+        if affected != 1 {
+            return Err(OllieError::PermissionDenied(
+                "cannot update a concurrently revoked device".into(),
+            ));
+        }
+        let updated = tx
+            .query_row(
+                "SELECT device_id, device_pubkey_b64, device_fingerprint, display_name, platform,
+                        scope_json, capabilities_json, auth_version, created_at, last_seen_at, revoked_at
+                 FROM remote_devices WHERE device_id = ?1",
+                [device_id],
+                parse_device_row,
+            )
+            .optional()
+            .map_err(storage_err)?
+            .ok_or_else(|| OllieError::NotFound(format!("remote device '{device_id}' not found")))?;
+        tx.commit().map_err(storage_err)?;
+        Ok(updated)
     }
 
     pub fn touch_remote_device_seen(&self, device_id: &str) -> OllieResult<()> {
@@ -391,35 +517,86 @@ impl OllieStore {
     // =========================================================================
 
     pub fn get_thread_queue_state(&self, thread_id: &str) -> OllieResult<ThreadQueueState> {
-        let entries = self.list_pending_messages(Some(thread_id))?;
-        let conn = self.read_conn();
-        let meta: Option<(i64, Option<String>, i64)> = conn
-            .query_row(
-                "SELECT paused, editing_by, revision FROM thread_queue_control WHERE thread_id = ?1",
-                [thread_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(storage_err)?;
-        let (paused, editing_by, revision) = meta.unwrap_or((0, None, 0));
-        Ok(ThreadQueueState {
-            thread_id: thread_id.to_owned(),
-            paused: paused != 0,
-            editing_by,
-            revision,
-            entries,
-        })
+        let mut conn = self.read_conn();
+        let tx = conn.transaction().map_err(storage_err)?;
+        let state = read_thread_queue_state_conn(&tx, thread_id)?;
+        tx.commit().map_err(storage_err)?;
+        Ok(state)
     }
 
     pub fn list_thread_queue_states(
         &self,
         thread_ids: &[String],
     ) -> OllieResult<Vec<ThreadQueueState>> {
+        if thread_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids_json = serde_json::to_string(thread_ids)?;
+        let mut conn = self.read_conn();
+        let tx = conn.transaction().map_err(storage_err)?;
+
+        let mut entries_by_thread: HashMap<String, Vec<QueueEntry>> = HashMap::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT queue_key, payload
+                     FROM pending_messages
+                     WHERE queue_key IN (SELECT value FROM json_each(?1))
+                     ORDER BY queue_key, position",
+                )
+                .map_err(storage_err)?;
+            let rows = stmt
+                .query_map([&ids_json], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(storage_err)?;
+            for row in rows {
+                let (key, payload) = row.map_err(storage_err)?;
+                let entry: QueueEntry = serde_json::from_str(&payload)?;
+                entries_by_thread.entry(key).or_default().push(entry);
+            }
+        }
+
+        let mut meta_by_thread: HashMap<String, (bool, Option<String>, i64)> = HashMap::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT thread_id, paused, editing_by, revision
+                     FROM thread_queue_control
+                     WHERE thread_id IN (SELECT value FROM json_each(?1))",
+                )
+                .map_err(storage_err)?;
+            let rows = stmt
+                .query_map([&ids_json], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)? != 0,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(storage_err)?;
+            for row in rows {
+                let (tid, paused, editing_by, revision) = row.map_err(storage_err)?;
+                meta_by_thread.insert(tid, (paused, editing_by, revision));
+            }
+        }
+
+        tx.commit().map_err(storage_err)?;
+
         let mut out = Vec::with_capacity(thread_ids.len());
         for tid in thread_ids {
-            let state = self.get_thread_queue_state(tid)?;
-            if !state.entries.is_empty() || state.paused || state.editing_by.is_some() || state.revision > 0 {
-                out.push(state);
+            let entries = entries_by_thread.get(tid).cloned().unwrap_or_default();
+            let (paused, editing_by, revision) =
+                meta_by_thread.get(tid).cloned().unwrap_or((false, None, 0));
+            if !entries.is_empty() || paused || editing_by.is_some() || revision > 0 {
+                out.push(ThreadQueueState {
+                    thread_id: tid.clone(),
+                    paused,
+                    editing_by,
+                    revision,
+                    entries,
+                });
             }
         }
         Ok(out)
@@ -469,9 +646,9 @@ impl OllieStore {
             params![thread_id, i64::from(paused), next_rev, now_rfc3339()],
         )
         .map_err(storage_err)?;
+        let state = read_thread_queue_state_conn(&tx, thread_id)?;
         tx.commit().map_err(storage_err)?;
-        drop(conn);
-        self.get_thread_queue_state(thread_id)
+        Ok(state)
     }
 
     pub fn set_thread_queue_editing(
@@ -495,9 +672,9 @@ impl OllieStore {
             params![thread_id, i64::from(paused), editing_by, next_rev, now_rfc3339()],
         )
         .map_err(storage_err)?;
+        let state = read_thread_queue_state_conn(&tx, thread_id)?;
         tx.commit().map_err(storage_err)?;
-        drop(conn);
-        self.get_thread_queue_state(thread_id)
+        Ok(state)
     }
 
     /// Atomically validate `expected_revision`, enqueue a message, and bump queue revision.
@@ -507,10 +684,10 @@ impl OllieStore {
         entry: &QueueEntry,
         expected_revision: Option<i64>,
     ) -> OllieResult<ThreadQueueState> {
+        let json = validate_checked_queue_entry(thread_id, entry)?;
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
         let current = Self::ensure_queue_revision_tx(&tx, thread_id, expected_revision)?;
-        let json = serde_json::to_string(entry)?;
         let inserted = tx
             .execute(
                 "INSERT INTO pending_messages(thread_id, request_id, position, payload, draft_project_id)
@@ -535,9 +712,9 @@ impl OllieStore {
             params![thread_id, next_rev, now_rfc3339()],
         )
         .map_err(storage_err)?;
+        let state = read_thread_queue_state_conn(&tx, thread_id)?;
         tx.commit().map_err(storage_err)?;
-        drop(conn);
-        self.get_thread_queue_state(thread_id)
+        Ok(state)
     }
 
     /// Atomically validate `expected_revision`, remove a queued message, and bump queue revision.
@@ -580,9 +757,9 @@ impl OllieStore {
             params![thread_id, next_rev, now_rfc3339(), remaining == 0],
         )
         .map_err(storage_err)?;
+        let state = read_thread_queue_state_conn(&tx, thread_id)?;
         tx.commit().map_err(storage_err)?;
-        drop(conn);
-        self.get_thread_queue_state(thread_id)
+        Ok(state)
     }
 
     /// Atomically validate `expected_revision`, reorder queued messages, and bump queue revision.
@@ -651,9 +828,9 @@ impl OllieStore {
             params![thread_id, next_rev, now_rfc3339()],
         )
         .map_err(storage_err)?;
+        let state = read_thread_queue_state_conn(&tx, thread_id)?;
         tx.commit().map_err(storage_err)?;
-        drop(conn);
-        self.get_thread_queue_state(thread_id)
+        Ok(state)
     }
 
     /// Atomically validate `expected_revision`, replace an existing queued entry payload,
@@ -664,6 +841,7 @@ impl OllieStore {
         entry: &QueueEntry,
         expected_revision: i64,
     ) -> OllieResult<ThreadQueueState> {
+        let json = validate_checked_queue_entry(thread_id, entry)?;
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
         let current = Self::ensure_queue_revision_tx(&tx, thread_id, Some(expected_revision))?;
@@ -681,12 +859,11 @@ impl OllieStore {
             ));
         };
         let existing: QueueEntry = serde_json::from_str(&existing_raw)?;
-        if existing.uncertain || entry.uncertain {
+        if existing.uncertain {
             return Err(OllieError::InvalidInput(
                 "uncertain queued message cannot be edited".into(),
             ));
         }
-        let json = serde_json::to_string(entry)?;
         tx.execute(
             "UPDATE pending_messages SET payload = ?3 WHERE queue_key = ?1 AND request_id = ?2",
             params![thread_id, entry.request_id, json],
@@ -703,9 +880,9 @@ impl OllieStore {
             params![thread_id, next_rev, now_rfc3339()],
         )
         .map_err(storage_err)?;
+        let state = read_thread_queue_state_conn(&tx, thread_id)?;
         tx.commit().map_err(storage_err)?;
-        drop(conn);
-        self.get_thread_queue_state(thread_id)
+        Ok(state)
     }
 
     /// Bump queue revision after an out-of-band queue mutation (such as `steer_queued`).
@@ -750,9 +927,9 @@ impl OllieStore {
             ],
         )
         .map_err(storage_err)?;
+        let state = read_thread_queue_state_conn(&tx, thread_id)?;
         tx.commit().map_err(storage_err)?;
-        drop(conn);
-        self.get_thread_queue_state(thread_id)
+        Ok(state)
     }
 
     /// Pause a thread's queue only when it currently has at least one queued entry.
@@ -785,9 +962,9 @@ impl OllieStore {
             params![thread_id, next_rev, now_rfc3339()],
         )
         .map_err(storage_err)?;
+        let state = read_thread_queue_state_conn(&tx, thread_id)?;
         tx.commit().map_err(storage_err)?;
-        drop(conn);
-        self.get_thread_queue_state(thread_id).map(Some)
+        Ok(Some(state))
     }
 }
 
@@ -1032,5 +1209,187 @@ mod remote_control_tests {
             .expect("non-empty queue should pause");
         assert!(paused.paused);
         assert_eq!(paused.revision, 6);
+    }
+
+    #[test]
+    fn corrupted_device_json_fails_closed_with_zero_capabilities_and_empty_scope() {
+        let store = OllieStore::open_in_memory().unwrap();
+        let dev = store
+            .upsert_remote_device(
+                None,
+                "pubkey_corrupt",
+                "ollie:aaaa:bbbb:cccc:dddd",
+                "Corrupted Device",
+                MobilePlatform::Android,
+                &DeviceScope::default(),
+                &DeviceCapabilities::default(),
+            )
+            .unwrap();
+
+        store
+            .conn
+            .lock()
+            .execute(
+                "UPDATE remote_devices SET scope_json = '{bad', capabilities_json = 'not-json' WHERE device_id = ?1",
+                [&dev.device_id],
+            )
+            .unwrap();
+
+        let loaded = store.get_remote_device(&dev.device_id).unwrap().unwrap();
+        assert!(!loaded.scope.all_local_projects);
+        assert!(!loaded.scope.all_online_ssh_projects);
+        assert!(!loaded.scope.allow_direct_chats);
+        assert!(loaded.scope.project_ids.is_empty());
+        assert!(loaded.scope.excluded_project_ids.is_empty());
+        assert!(!loaded.capabilities.read);
+        assert!(!loaded.capabilities.send);
+        assert!(!loaded.capabilities.approve_once);
+        assert!(!loaded.capabilities.elevate_permissions);
+        assert!(!loaded.capabilities.answer);
+        assert!(!loaded.capabilities.control);
+        assert!(!loaded.capabilities.manage_threads);
+        assert!(!loaded.capabilities.workspace_actions);
+        assert!(!loaded.capabilities.upload_attachments);
+
+        // Desktop UI can still list and revoke the corrupted device.
+        assert_eq!(store.list_remote_devices(false).unwrap().len(), 1);
+        let revoked = store.revoke_remote_device(&dev.device_id).unwrap();
+        assert!(revoked.revoked_at.is_some());
+    }
+
+    #[test]
+    fn update_remote_device_auth_rejects_revoked_device_and_batches_queue_states() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = OllieStore::open(&tmp.path().join("remote.db")).unwrap();
+
+        let dev = store
+            .upsert_remote_device(
+                None,
+                "pubkey_rev",
+                "ollie:1111:2222:3333:4444",
+                "Phone",
+                MobilePlatform::Ios,
+                &DeviceScope::default(),
+                &DeviceCapabilities::default(),
+            )
+            .unwrap();
+        store.revoke_remote_device(&dev.device_id).unwrap();
+        let err = store
+            .update_remote_device_auth(&dev.device_id, Some("Renamed"), None, None)
+            .unwrap_err();
+        assert!(matches!(err, OllieError::PermissionDenied(_)));
+
+        // File-backed read_conn (PRAGMA query_only = ON) must support transactional
+        // get_thread_queue_state and batched list_thread_queue_states cleanly.
+        let t1 = store.create_thread(CreateThreadInput::default()).unwrap();
+        let t2 = store.create_thread(CreateThreadInput::default()).unwrap();
+        let t3 = store.create_thread(CreateThreadInput::default()).unwrap();
+        let make = |tid: &str, req: &str| QueueEntry {
+            request_id: req.into(),
+            input: SendMessageInput {
+                thread_id: tid.into(),
+                prompt: format!("msg {req}"),
+                agent_id: Some("codex".into()),
+                model_id: Some(Some("gpt-5".into())),
+                execution_mode: Some(AgentExecutionMode::Supervised),
+                ..Default::default()
+            },
+            history_epoch: 0,
+            project_id: None,
+            worktree_path: None,
+            worktree_branch: None,
+            repo_root_path: None,
+            worktree_policy: None,
+            default_branch: None,
+            ssh_identity: None,
+            uncertain: false,
+        };
+        store
+            .enqueue_checked(&t1.thread_id, &make(&t1.thread_id, "r1"), Some(0))
+            .unwrap();
+        store
+            .set_thread_queue_paused(&t2.thread_id, true, Some(0))
+            .unwrap();
+
+        let single = store.get_thread_queue_state(&t1.thread_id).unwrap();
+        assert_eq!(single.revision, 1);
+        assert_eq!(single.entries.len(), 1);
+
+        let states = store
+            .list_thread_queue_states(&[
+                t1.thread_id.clone(),
+                t2.thread_id.clone(),
+                t3.thread_id.clone(),
+            ])
+            .unwrap();
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].thread_id, t1.thread_id);
+        assert_eq!(states[0].entries.len(), 1);
+        assert_eq!(states[1].thread_id, t2.thread_id);
+        assert!(states[1].paused);
+    }
+
+    #[test]
+    fn checked_queue_mutations_enforce_queue_entry_payload_invariants() {
+        let store = OllieStore::open_in_memory().unwrap();
+        let thread = store.create_thread(CreateThreadInput::default()).unwrap();
+        let valid = QueueEntry {
+            request_id: "req_valid".into(),
+            input: SendMessageInput {
+                thread_id: thread.thread_id.clone(),
+                prompt: "hello".into(),
+                agent_id: Some("codex".into()),
+                model_id: Some(Some("gpt-5".into())),
+                execution_mode: Some(AgentExecutionMode::Supervised),
+                ..Default::default()
+            },
+            history_epoch: 0,
+            project_id: None,
+            worktree_path: None,
+            worktree_branch: None,
+            repo_root_path: None,
+            worktree_policy: None,
+            default_branch: None,
+            ssh_identity: None,
+            uncertain: false,
+        };
+
+        // Draft thread keys must be rejected.
+        let mut draft_entry = valid.clone();
+        draft_entry.input.thread_id = "__draft__:direct".into();
+        assert!(store
+            .enqueue_checked("__draft__:direct", &draft_entry, None)
+            .is_err());
+
+        // Each invariant violation is rejected on enqueue_checked.
+        let bad_cases: [fn(&mut QueueEntry); 8] = [
+            |e| e.request_id = "   ".into(),
+            |e| e.input.thread_id = "thr_other".into(),
+            |e| e.uncertain = true,
+            |e| e.input.edit_from_seq = Some(1),
+            |e| e.input.agent_id = Some(String::new()),
+            |e| e.input.model_id = None,
+            |e| e.input.execution_mode = None,
+            |e| e.input.prompt = "   ".into(),
+        ];
+        for mutate in bad_cases {
+            let mut bad = valid.clone();
+            mutate(&mut bad);
+            assert!(store
+                .enqueue_checked(&thread.thread_id, &bad, Some(0))
+                .is_err());
+        }
+
+        // Enqueue valid entry, then verify replace_queued_checked also enforces every invariant.
+        store
+            .enqueue_checked(&thread.thread_id, &valid, Some(0))
+            .unwrap();
+        for mutate in bad_cases {
+            let mut bad = valid.clone();
+            mutate(&mut bad);
+            assert!(store
+                .replace_queued_checked(&thread.thread_id, &bad, 1)
+                .is_err());
+        }
     }
 }

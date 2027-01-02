@@ -26,6 +26,12 @@ export interface QrScannerModalProps {
   onScanned: (uri: string) => void;
   /** Optional header title (defaults to "扫码连接桌面"). */
   title?: string;
+  /** Skip calling `scanQrNative()` again when the caller already attempted native scan. */
+  skipNativeScan?: boolean;
+  /** Optional initial fallback mode when opening after a native scan failure/denial. */
+  initialMode?: "permission_denied" | "fallback_only" | "web_camera";
+  /** Optional initial error message (e.g. from native scan permission denial or non-Ollie QR). */
+  initialError?: string | null;
 }
 
 type ModalMode =
@@ -61,6 +67,9 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
   onClose,
   onScanned,
   title = "扫码连接桌面",
+  skipNativeScan = false,
+  initialMode,
+  initialError = null,
 }) => {
   const [mode, setMode] = useState<ModalMode>("idle");
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -77,6 +86,9 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
+  const deliverTimerRef = useRef<number | null>(null);
+  const activeRef = useRef(false);
+  const cameraRunIdRef = useRef(0);
   const scanDeliveredRef = useRef(false);
   const lastInvalidHintAtRef = useRef(0);
   const onCloseRef = useRef(onClose);
@@ -85,9 +97,14 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
   onScannedRef.current = onScanned;
 
   const stopCamera = useCallback(() => {
+    cameraRunIdRef.current += 1;
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
+    }
+    if (deliverTimerRef.current !== null) {
+      window.clearTimeout(deliverTimerRef.current);
+      deliverTimerRef.current = null;
     }
     const stream = streamRef.current;
     if (stream) {
@@ -111,7 +128,9 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
       setErrorMessage(null);
       setStatusMessage("已识别配对码，正在加密连接…");
       stopCamera();
-      window.setTimeout(() => {
+      deliverTimerRef.current = window.setTimeout(() => {
+        deliverTimerRef.current = null;
+        if (!activeRef.current) return;
         onScannedRef.current(uri);
         onCloseRef.current();
       }, 160);
@@ -120,7 +139,11 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
   );
 
   // Start WebView / browser live camera loop when entering `web_camera` mode.
-  const startWebCamera = useCallback(async () => {
+  const startWebCamera = useCallback(async (fallbackHint?: string | null) => {
+    const runId = ++cameraRunIdRef.current;
+    const isStale = () =>
+      !activeRef.current || cameraRunIdRef.current !== runId || scanDeliveredRef.current;
+
     setErrorMessage(null);
     setStatusMessage(null);
     setLockedSuccess(false);
@@ -130,8 +153,11 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
       !navigator.mediaDevices ||
       typeof navigator.mediaDevices.getUserMedia !== "function"
     ) {
+      if (isStale()) return;
       setMode("fallback_only");
-      setErrorMessage("当前浏览器环境不支持实时摄像头预览，可拍照选图或粘贴配对 URI。");
+      setErrorMessage(
+        fallbackHint || "当前浏览器环境不支持实时摄像头预览，可拍照选图或粘贴配对 URI。"
+      );
       return;
     }
 
@@ -145,7 +171,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
         audio: false,
       });
 
-      if (scanDeliveredRef.current) {
+      if (isStale()) {
         for (const t of stream.getTracks()) t.stop();
         return;
       }
@@ -160,8 +186,20 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
       setMode("web_camera");
       const useBarcodeDetector = await hasNativeBarcodeDetector();
 
+      if (isStale()) {
+        for (const t of stream.getTracks()) t.stop();
+        if (streamRef.current === stream) {
+          streamRef.current = null;
+        }
+        return;
+      }
+
       // Wait one animation frame for <video> to attach after state transition.
       const attachAndLoop = () => {
+        if (isStale() || !streamRef.current) {
+          rafRef.current = null;
+          return;
+        }
         const video = videoRef.current;
         if (!video) {
           rafRef.current = requestAnimationFrame(attachAndLoop);
@@ -174,7 +212,10 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
         let busy = false;
 
         const tick = (now: number) => {
-          if (scanDeliveredRef.current || !streamRef.current) return;
+          if (isStale() || !streamRef.current) {
+            rafRef.current = null;
+            return;
+          }
           rafRef.current = requestAnimationFrame(tick);
 
           if (busy || now - lastScanTime < 130) return;
@@ -190,7 +231,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
               if (useBarcodeDetector) {
                 raw = await decodeQrWithBarcodeDetector(v);
               }
-              if (!raw) {
+              if (!raw && !isStale()) {
                 let canvas = canvasRef.current;
                 if (!canvas) {
                   canvas = document.createElement("canvas");
@@ -211,7 +252,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
                 }
               }
 
-              if (raw && !scanDeliveredRef.current) {
+              if (raw && !isStale()) {
                 const pairingUri = extractOlliePairingUri(raw);
                 if (pairingUri) {
                   deliverScannedUri(pairingUri);
@@ -231,13 +272,16 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
 
       rafRef.current = requestAnimationFrame(attachAndLoop);
     } catch (err) {
+      if (isStale()) return;
       const name = err instanceof DOMException ? err.name : "";
       if (name === "NotAllowedError" || name === "PermissionDeniedError") {
         setMode("permission_denied");
         setErrorMessage("相机权限未开启，请允许访问摄像头，或改用拍照选图 / 手动粘贴 URI。");
       } else {
         setMode("fallback_only");
-        setErrorMessage("未能启动实时摄像头预览，可直接拍照选图识别或粘贴配对 URI。");
+        setErrorMessage(
+          fallbackHint || "未能启动实时摄像头预览，可直接拍照选图识别或粘贴配对 URI。"
+        );
       }
     }
   }, [deliverScannedUri]);
@@ -245,6 +289,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
   // Orchestrate native iOS AVFoundation scanner vs WebView fallback on open.
   useEffect(() => {
     if (!open) {
+      activeRef.current = false;
       stopCamera();
       setMode("idle");
       setStatusMessage(null);
@@ -257,22 +302,37 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
     }
 
     let cancelled = false;
+    activeRef.current = true;
     scanDeliveredRef.current = false;
     setErrorMessage(null);
     setStatusMessage(null);
     setLockedSuccess(false);
     setPasteExpanded(false);
 
-    if (isMobileTauriRuntime()) {
+    if (skipNativeScan) {
+      if (initialMode === "permission_denied" || initialMode === "fallback_only") {
+        setMode(initialMode);
+        setErrorMessage(initialError ?? null);
+      } else {
+        void startWebCamera(initialError);
+      }
+    } else if (isMobileTauriRuntime()) {
       setMode("native_launching");
       void scanQrNative()
         .then((outcome) => {
-          if (cancelled) return;
+          if (cancelled || !activeRef.current) return;
           if (outcome.status === "scanned") {
-            const validated = extractOlliePairingUri(outcome.uri) ?? outcome.uri;
-            scanDeliveredRef.current = true;
-            onScannedRef.current(validated);
-            onCloseRef.current();
+            const validated = extractOlliePairingUri(outcome.uri);
+            if (validated) {
+              scanDeliveredRef.current = true;
+              onScannedRef.current(validated);
+              onCloseRef.current();
+            } else {
+              setMode("fallback_only");
+              setErrorMessage(
+                "该二维码不是 Ollie 桌面配对码，请扫描桌面「设置 → 远程控制」中的二维码。"
+              );
+            }
           } else if (outcome.status === "cancelled") {
             onCloseRef.current();
           } else if (outcome.status === "permission_denied") {
@@ -280,23 +340,24 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
             setErrorMessage(outcome.message);
           } else {
             // Android Tauri or non-iOS host -> smoothly fall back to WebView live camera!
-            void startWebCamera();
+            void startWebCamera(outcome.message);
           }
         })
         .catch(() => {
-          if (!cancelled) {
-            void startWebCamera();
+          if (!cancelled && activeRef.current) {
+            void startWebCamera(initialError);
           }
         });
     } else {
-      void startWebCamera();
+      void startWebCamera(initialError);
     }
 
     return () => {
       cancelled = true;
+      activeRef.current = false;
       stopCamera();
     };
-  }, [open, startWebCamera, stopCamera]);
+  }, [open, skipNativeScan, initialMode, initialError, startWebCamera, stopCamera]);
 
   const handleToggleTorch = async () => {
     const track = streamRef.current?.getVideoTracks()[0];

@@ -1205,11 +1205,11 @@ pub struct SshMcpServer {
 
 impl SshMcpServer {
     pub fn portable(&self) -> bool {
-        let id = self.id.to_ascii_lowercase();
-        !matches!(id.as_str(), "ollie_browser" | "ollie_computer")
-            && !id.is_empty()
-            && id.len() <= 128
-            && id
+        !crate::tools::is_builtin_mcp_server_id(&self.id)
+            && !self.id.is_empty()
+            && self.id.len() <= 128
+            && self
+                .id
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
             && self
@@ -1231,6 +1231,7 @@ impl SshMcpServer {
 
     pub fn matches(&self, server: &McpServerConfig) -> bool {
         server.enabled
+            && server.transport == McpTransport::Stdio
             && self.id == server.id
             && self.command == server.command
             && self.args == server.args
@@ -2274,4 +2275,44 @@ fn thread_computer_scope_control_status_and_events_ipc_contract() {
         EngineEvent::ThreadComputerScopeChanged { thread_id, scope }
             if thread_id == "thr_42" && scope == locked_window
     ));
+}
+
+#[test]
+fn ssh_mcp_server_rejects_all_builtin_servers_and_non_stdio_transports() {
+    for builtin in [
+        "ollie_browser",
+        "ollie_computer",
+        "ollie_prototype",
+        "OLLIE_PROTOTYPE",
+    ] {
+        let grant = SshMcpServer {
+            id: builtin.into(),
+            command: "tool".into(),
+            args: vec![],
+        };
+        assert!(!grant.portable(), "builtin server {builtin} must not be portable");
+    }
+
+    let valid = SshMcpServer {
+        id: "docs".into(),
+        command: "docs-cli".into(),
+        args: vec!["--stdio".into()],
+    };
+    assert!(valid.portable());
+
+    let stdio_cfg = McpServerConfig {
+        id: "docs".into(),
+        transport: McpTransport::Stdio,
+        command: "docs-cli".into(),
+        args: vec!["--stdio".into()],
+        enabled: true,
+        ..Default::default()
+    };
+    assert!(valid.matches(&stdio_cfg));
+
+    let http_cfg = McpServerConfig {
+        transport: McpTransport::StreamableHttp,
+        ..stdio_cfg
+    };
+    assert!(!valid.matches(&http_cfg));
 }

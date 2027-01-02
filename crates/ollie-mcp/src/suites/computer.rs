@@ -615,12 +615,22 @@ fn native_error_output(err: ComputerError) -> ToolCallOutput {
     }
 }
 
-pub(in crate::suites::computer) fn maybe_record_focus_preempted(
+pub(in crate::suites::computer) async fn read_frontmost_pid(
+    manager: &Arc<ComputerManager>,
+) -> Option<u32> {
+    let mgr = Arc::clone(manager);
+    tokio::task::spawn_blocking(move || mgr.backend().frontmost_pid())
+        .await
+        .ok()
+        .flatten()
+}
+
+pub(in crate::suites::computer) async fn maybe_record_focus_preempted(
     lease_guard: &dyn ComputerLeaseGuard,
     prev_pid: Option<u32>,
     target_pid: Option<u32>,
     used_ax_action: bool,
-    manager: &ComputerManager,
+    manager: &Arc<ComputerManager>,
 ) {
     if used_ax_action {
         return;
@@ -628,7 +638,10 @@ pub(in crate::suites::computer) fn maybe_record_focus_preempted(
     let Some(prev) = prev_pid else {
         return;
     };
-    let effective_target = target_pid.or_else(|| manager.backend().frontmost_pid());
+    let effective_target = match target_pid {
+        Some(pid) => Some(pid),
+        None => read_frontmost_pid(manager).await,
+    };
     if effective_target != Some(prev) {
         lease_guard.record_focus_preempted(prev, effective_target);
     }
@@ -788,25 +801,6 @@ fn format_json_with_error(value: &Value, is_error: bool) -> ToolCallOutput {
         content: vec![ContentBlock::Text { text: rendered }],
         is_error,
     }
-}
-
-async fn finalize_interactive_result<T: serde::Serialize>(
-    manager: &Arc<ComputerManager>,
-    ctx: &ComputerToolContext,
-    payload: &T,
-    target_window_id: Option<u32>,
-    post: PostCaptureOptions,
-) -> ToolCallOutput {
-    finalize_interactive_result_full(
-        manager,
-        ctx,
-        None,
-        payload,
-        target_window_id,
-        post,
-        false,
-    )
-    .await
 }
 
 pub(in crate::suites::computer) async fn finalize_interactive_result_with_provider<
@@ -1555,7 +1549,7 @@ impl McpTool for ComputerFocusWindowTool {
             Err(err) => return ToolCallOutput::error(err),
         };
 
-        let prev_pid = self.manager.backend().frontmost_pid();
+        let prev_pid = read_frontmost_pid(&self.manager).await;
         let mgr = Arc::clone(&self.manager);
         let session_id = ctx.session_id.clone();
         let scope = ctx.scope.clone();
@@ -1577,7 +1571,8 @@ impl McpTool for ComputerFocusWindowTool {
             Some(focused.pid),
             false,
             &self.manager,
-        );
+        )
+        .await;
         lease_guard.update_target(Some(&focused.app_name), Some(&focused.title));
         let mut payload = serde_json::to_value(&focused).unwrap_or_else(|_| json!({}));
         if let Some(obj) = payload.as_object_mut() {
@@ -1703,7 +1698,7 @@ impl McpTool for ComputerClickTool {
             Err(err) => return ToolCallOutput::error(err),
         };
 
-        let prev_pid = self.manager.backend().frontmost_pid();
+        let prev_pid = read_frontmost_pid(&self.manager).await;
         let mgr = Arc::clone(&self.manager);
         let session_id = ctx.session_id.clone();
         let scope = ctx.scope.clone();
@@ -1730,7 +1725,8 @@ impl McpTool for ComputerClickTool {
             result.target_pid,
             result.used_ax_action,
             &self.manager,
-        );
+        )
+        .await;
         lease_guard.update_target(
             result.target_app.as_deref(),
             result.target_window_title.as_deref(),
@@ -1846,7 +1842,7 @@ impl McpTool for ComputerMoveDragTool {
             Err(err) => return ToolCallOutput::error(err),
         };
 
-        let prev_pid = self.manager.backend().frontmost_pid();
+        let prev_pid = read_frontmost_pid(&self.manager).await;
         let mgr = Arc::clone(&self.manager);
         let session_id = ctx.session_id.clone();
         let scope = ctx.scope.clone();
@@ -1879,7 +1875,8 @@ impl McpTool for ComputerMoveDragTool {
             result.target_pid,
             false,
             &self.manager,
-        );
+        )
+        .await;
         lease_guard.update_target(
             result.target_app.as_deref(),
             result.target_window_title.as_deref(),
@@ -1976,7 +1973,7 @@ impl McpTool for ComputerScrollTool {
             Err(err) => return ToolCallOutput::error(err),
         };
 
-        let prev_pid = self.manager.backend().frontmost_pid();
+        let prev_pid = read_frontmost_pid(&self.manager).await;
         let mgr = Arc::clone(&self.manager);
         let session_id = ctx.session_id.clone();
         let scope = ctx.scope.clone();
@@ -2001,7 +1998,8 @@ impl McpTool for ComputerScrollTool {
             result.target_pid,
             false,
             &self.manager,
-        );
+        )
+        .await;
         lease_guard.update_target(
             result.target_app.as_deref(),
             result.target_window_title.as_deref(),
@@ -2115,7 +2113,7 @@ impl McpTool for ComputerTypeTool {
             clear,
             submit,
         };
-        let prev_pid = self.manager.backend().frontmost_pid();
+        let prev_pid = read_frontmost_pid(&self.manager).await;
         let result = match tokio::task::spawn_blocking(move || mgr.type_text(&session_id, &scope, opts))
             .await
         {
@@ -2130,7 +2128,8 @@ impl McpTool for ComputerTypeTool {
             result.target_pid,
             result.used_ax_action,
             &self.manager,
-        );
+        )
+        .await;
         lease_guard.update_target(
             result.target_app.as_deref(),
             result.target_window_title.as_deref(),
@@ -2231,7 +2230,7 @@ impl McpTool for ComputerKeyTool {
         let mgr = Arc::clone(&self.manager);
         let session_id = ctx.session_id.clone();
         let scope = ctx.scope.clone();
-        let prev_pid = self.manager.backend().frontmost_pid();
+        let prev_pid = read_frontmost_pid(&self.manager).await;
         let result = match tokio::task::spawn_blocking(move || {
             mgr.press_key(&session_id, &scope, &key, repeat)
         })
@@ -2248,7 +2247,8 @@ impl McpTool for ComputerKeyTool {
             result.target_pid,
             false,
             &self.manager,
-        );
+        )
+        .await;
         lease_guard.update_target(
             result.target_app.as_deref(),
             result.target_window_title.as_deref(),
@@ -2326,9 +2326,10 @@ impl McpTool for ComputerWaitTool {
         if let Some(ref win) = result.matched_window {
             lease_guard.update_target(Some(&win.app_name), Some(&win.title));
         }
-        finalize_interactive_result(
+        finalize_interactive_result_with_provider(
             &self.manager,
             &ctx,
+            Some(&*self.provider),
             &result,
             result.matched_window.as_ref().map(|w| w.window_id),
             post,
@@ -2520,7 +2521,7 @@ impl McpTool for ComputerBatchTool {
             Err(err) => return ToolCallOutput::error(err),
         };
 
-        let prev_pid = self.manager.backend().frontmost_pid();
+        let prev_pid = read_frontmost_pid(&self.manager).await;
         let opts = BatchOptions { steps, delay_ms };
         let result = match self
             .manager
@@ -2531,7 +2532,7 @@ impl McpTool for ComputerBatchTool {
             Err(err) => return native_error_output(err),
         };
 
-        maybe_record_focus_preempted(&*lease_guard, prev_pid, None, false, &self.manager);
+        maybe_record_focus_preempted(&*lease_guard, prev_pid, None, false, &self.manager).await;
         if result.target_app.is_some() || result.target_window_title.is_some() {
             lease_guard.update_target(
                 result.target_app.as_deref(),

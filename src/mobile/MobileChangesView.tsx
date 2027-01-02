@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   ChevronDown,
@@ -15,6 +15,7 @@ import type {
   TurnRecord,
   WorktreeDiffResponse,
 } from "../ipc/types.ts";
+import { MOBILE_MAX_PATCH_LINES, slicePatchForDisplay } from "./model.ts";
 import { remoteApi } from "./transport.ts";
 import { BottomSheet } from "./BottomSheet.tsx";
 import { formatMobileError } from "./utils.ts";
@@ -33,8 +34,7 @@ export interface MobileChangesViewProps {
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
-function renderUnifiedPatch(patch: string) {
-  const lines = patch.split("\n", 1200);
+function renderUnifiedPatchLines(lines: readonly string[]) {
   return lines.map((line, i) => {
     const cls =
       line.startsWith("+") && !line.startsWith("+++")
@@ -52,6 +52,63 @@ function renderUnifiedPatch(patch: string) {
     );
   });
 }
+
+type DiffFileEntry = WorktreeDiffResponse["files"][number];
+
+const MobileDiffFileItem = React.memo(function MobileDiffFileItem({
+  file,
+  isOpen,
+  onToggle,
+}: {
+  file: DiffFileEntry;
+  isOpen: boolean;
+  onToggle: (path: string, currentOpen: boolean) => void;
+}) {
+  const renderedPatch = useMemo(() => {
+    if (!isOpen || !file.patch) return null;
+    const { lines, truncated } = slicePatchForDisplay(file.patch, MOBILE_MAX_PATCH_LINES);
+    return {
+      nodes: renderUnifiedPatchLines(lines),
+      truncated,
+    };
+  }, [isOpen, file.patch]);
+
+  return (
+    <div className="om-diff-file">
+      <button
+        type="button"
+        className="om-diff-file-head"
+        onClick={() => onToggle(file.path, isOpen)}
+      >
+        {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        <span className="om-diff-path">{file.path}</span>
+        <span className="om-diff-stat-add">+{file.additions}</span>
+        <span className="om-diff-stat-del">-{file.deletions}</span>
+      </button>
+      {isOpen && (
+        <>
+          <pre className="om-diff-patch">
+            {renderedPatch ? renderedPatch.nodes : "(二进制或空补丁)"}
+          </pre>
+          {renderedPatch?.truncated && (
+            <div
+              role="note"
+              style={{
+                padding: "6px 10px",
+                borderTop: "1px solid var(--om-border)",
+                fontSize: 11.5,
+                color: "var(--om-amber)",
+                background: "var(--om-surface)",
+              }}
+            >
+              补丁内容过长，仅展示前 {MOBILE_MAX_PATCH_LINES.toLocaleString()} 行，请在桌面端查看完整变更。
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+});
 
 export const MobileChangesView: React.FC<MobileChangesViewProps> = ({
   thread,
@@ -94,6 +151,10 @@ export const MobileChangesView: React.FC<MobileChangesViewProps> = ({
     () => turns.filter((t) => Boolean(t.preSnapshotRef || t.postSnapshotRef)).slice().reverse(),
     [turns]
   );
+
+  const handleToggleFile = useCallback((path: string, currentOpen: boolean) => {
+    setExpanded((prev) => ({ ...prev, [path]: !currentOpen }));
+  }, []);
 
   const canAct = canWrite && canWorkspaceActions && !isRunning && !thread.archived;
 
@@ -245,25 +306,12 @@ export const MobileChangesView: React.FC<MobileChangesViewProps> = ({
           files.map((file) => {
             const isOpen = expanded[file.path] ?? files.length <= 2;
             return (
-              <div key={file.path} className="om-diff-file">
-                <button
-                  type="button"
-                  className="om-diff-file-head"
-                  onClick={() =>
-                    setExpanded((prev) => ({ ...prev, [file.path]: !isOpen }))
-                  }
-                >
-                  {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  <span className="om-diff-path">{file.path}</span>
-                  <span className="om-diff-stat-add">+{file.additions}</span>
-                  <span className="om-diff-stat-del">-{file.deletions}</span>
-                </button>
-                {isOpen && (
-                  <pre className="om-diff-patch">
-                    {file.patch ? renderUnifiedPatch(file.patch) : "(二进制或空补丁)"}
-                  </pre>
-                )}
-              </div>
+              <MobileDiffFileItem
+                key={file.path}
+                file={file}
+                isOpen={isOpen}
+                onToggle={handleToggleFile}
+              />
             );
           })
         )}

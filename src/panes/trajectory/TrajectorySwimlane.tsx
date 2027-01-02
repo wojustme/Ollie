@@ -56,6 +56,7 @@ export const TrajectorySwimlane: React.FC<TrajectorySwimlaneProps> = React.memo(
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const scrollerRef = useRef<HTMLDivElement | null>(null);
     const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+    const [themeTick, setThemeTick] = useState(0);
 
     const hoveredRow = hoveredIndex != null ? rows[hoveredIndex] ?? null : null;
 
@@ -71,82 +72,89 @@ export const TrajectorySwimlane: React.FC<TrajectorySwimlaneProps> = React.memo(
       }
     }, [activeRowId, rows]);
 
-    // Canvas renderer for large sessions (>300 steps)
+    // Observe theme switches separately from per-frame redraws
     useEffect(() => {
-      if (!useCanvas || !canvasRef.current) return;
-      const canvas = canvasRef.current;
-      const draw = () => {
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const stepPitch = 10; // compact pitch for large traces
-        const blockW = 8;
-        const width = Math.max(rows.length * stepPitch + 8, 120);
-        const height = CELL_H * 3 + ROW_GAP * 2 + 8;
-        canvas.width = Math.ceil(width * dpr);
-        canvas.height = Math.ceil(height * dpr);
-        canvas.style.width = `${width}px`;
-        canvas.style.height = `${height}px`;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return;
-        ctx.scale(dpr, dpr);
-        ctx.clearRect(0, 0, width, height);
-
-        const styles = getComputedStyle(canvas);
-        const colors = {
-          sys: styles.getPropertyValue("--traj-lane-sys").trim() || "#8d96a3",
-          ctx: styles.getPropertyValue("--traj-lane-ctx").trim() || "#2ea06b",
-          usr: styles.getPropertyValue("--traj-lane-usr").trim() || "#3b82f6",
-          ast: styles.getPropertyValue("--traj-lane-ast").trim() || "#8b5cf6",
-          tol: styles.getPropertyValue("--traj-lane-tol").trim() || "#e07c24",
-          sub: styles.getPropertyValue("--traj-lane-sub").trim() || "#ea9a4e",
-          err: styles.getPropertyValue("--traj-lane-err").trim() || "#dc2626",
-          accent: styles.getPropertyValue("--accent").trim() || "#2557a7",
-        };
-
-        for (let i = 0; i < rows.length; i++) {
-          const r = rows[i]!;
-          const x = 4 + i * stepPitch;
-          const trackIdx = r.lane === "input" ? 0 : r.lane === "model" ? 1 : 2;
-          const y = 4 + trackIdx * (CELL_H + ROW_GAP);
-          const matched = !isFiltered || matchedIds.has(r.rowId);
-          ctx.globalAlpha = matched ? 1 : 0.18;
-          ctx.fillStyle = r.isError
-            ? colors.err
-            : r.lane === "input"
-              ? r.badge === "system"
-                ? colors.sys
-                : r.badge === "user"
-                  ? colors.usr
-                  : colors.ctx
-              : r.lane === "model"
-                ? colors.ast
-                : r.badge === "sub_tool"
-                  ? colors.sub
-                  : colors.tol;
-          ctx.beginPath();
-          ctx.roundRect(x, y, blockW, CELL_H, 2);
-          ctx.fill();
-
-          if (r.rowId === activeRowId) {
-            ctx.globalAlpha = 0.16;
-            ctx.fillStyle = colors.accent;
-            ctx.beginPath();
-            ctx.roundRect(x - 1, 1, blockW + 2, height - 2, 3);
-            ctx.fill();
-            ctx.globalAlpha = 1;
-            ctx.fillRect(x, height - 2.5, blockW, 2);
-          }
-        }
-        ctx.globalAlpha = 1;
-      };
-
-      draw();
-      const observer = new MutationObserver(draw);
+      if (!useCanvas) return;
+      const observer = new MutationObserver(() => {
+        setThemeTick((tick) => tick + 1);
+      });
       observer.observe(document.documentElement, {
         attributes: true,
         attributeFilter: ["data-theme"],
       });
       return () => observer.disconnect();
-    }, [useCanvas, rows, matchedIds, isFiltered, activeRowId]);
+    }, [useCanvas]);
+
+    // Canvas renderer for large sessions (>300 steps)
+    useEffect(() => {
+      if (!useCanvas || !canvasRef.current) return;
+      const canvas = canvasRef.current;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const stepPitch = 10; // compact pitch for large traces
+      const blockW = 8;
+      const width = Math.max(rows.length * stepPitch + 8, 120);
+      const height = CELL_H * 3 + ROW_GAP * 2 + 8;
+      const pixelWidth = Math.ceil(width * dpr);
+      const pixelHeight = Math.ceil(height * dpr);
+      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+        canvas.style.width = `${width}px`;
+        canvas.style.height = `${height}px`;
+      }
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+
+      const styles = getComputedStyle(canvas);
+      const colors = {
+        sys: styles.getPropertyValue("--traj-lane-sys").trim() || "#8d96a3",
+        ctx: styles.getPropertyValue("--traj-lane-ctx").trim() || "#2ea06b",
+        usr: styles.getPropertyValue("--traj-lane-usr").trim() || "#3b82f6",
+        ast: styles.getPropertyValue("--traj-lane-ast").trim() || "#8b5cf6",
+        tol: styles.getPropertyValue("--traj-lane-tol").trim() || "#e07c24",
+        sub: styles.getPropertyValue("--traj-lane-sub").trim() || "#ea9a4e",
+        err: styles.getPropertyValue("--traj-lane-err").trim() || "#dc2626",
+        accent: styles.getPropertyValue("--accent").trim() || "#2557a7",
+      };
+
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i]!;
+        const x = 4 + i * stepPitch;
+        const trackIdx = r.lane === "input" ? 0 : r.lane === "model" ? 1 : 2;
+        const y = 4 + trackIdx * (CELL_H + ROW_GAP);
+        const matched = !isFiltered || matchedIds.has(r.rowId);
+        ctx.globalAlpha = matched ? 1 : 0.18;
+        ctx.fillStyle = r.isError
+          ? colors.err
+          : r.lane === "input"
+            ? r.badge === "system"
+              ? colors.sys
+              : r.badge === "user"
+                ? colors.usr
+                : colors.ctx
+            : r.lane === "model"
+              ? colors.ast
+              : r.badge === "sub_tool"
+                ? colors.sub
+                : colors.tol;
+        ctx.beginPath();
+        ctx.roundRect(x, y, blockW, CELL_H, 2);
+        ctx.fill();
+
+        if (r.rowId === activeRowId) {
+          ctx.globalAlpha = 0.16;
+          ctx.fillStyle = colors.accent;
+          ctx.beginPath();
+          ctx.roundRect(x - 1, 1, blockW + 2, height - 2, 3);
+          ctx.fill();
+          ctx.globalAlpha = 1;
+          ctx.fillRect(x, height - 2.5, blockW, 2);
+        }
+      }
+      ctx.globalAlpha = 1;
+    }, [useCanvas, rows, matchedIds, isFiltered, activeRowId, themeTick]);
 
     const hoverSummary = useMemo(() => {
       if (!hoveredRow) return null;

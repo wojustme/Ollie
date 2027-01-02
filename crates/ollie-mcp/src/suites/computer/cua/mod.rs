@@ -50,10 +50,7 @@ struct Capture {
 
 impl WindowImage {
     fn fingerprint(&self) -> u64 {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut h = DefaultHasher::new();
-        self.data.hash(&mut h);
-        h.finish()
+        ollie_computer::content_fingerprint_base64(&self.data)
     }
 }
 

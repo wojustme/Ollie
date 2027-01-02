@@ -214,10 +214,19 @@ impl PlatformBackend for WindowsBackend {
             }
             let window_id = w.id().unwrap_or(0);
             let pid = w.pid().unwrap_or(0);
-            let app_name = w.app_name().unwrap_or_default();
-            let process_name = query_process_exe_name(pid).unwrap_or_else(|| app_name.clone());
+            let raw_app_name = w.app_name().unwrap_or_default();
+            let process_name = query_process_exe_name(pid).unwrap_or_else(|| raw_app_name.clone());
+            let app_name = normalize_windows_app_name(&raw_app_name, &process_name);
             let title = w.title().unwrap_or_default();
-            let display_id = w.current_monitor().ok().and_then(|m| m.id().ok());
+            let hwnd = window_id as usize as HWND;
+            let (x, y, width, height) = query_hwnd_bounds(hwnd)
+                .filter(|&(_, _, bw, bh)| bw >= 20 && bh >= 20)
+                .unwrap_or_else(|| (w.x().unwrap_or(0), w.y().unwrap_or(0), width, height));
+            let display_id = w
+                .current_monitor()
+                .ok()
+                .and_then(|m| m.id().ok())
+                .or_else(|| monitor_id_for_rect(x, y, width, height));
             out.push(WindowInfo {
                 window_id,
                 app_name,
@@ -225,8 +234,8 @@ impl PlatformBackend for WindowsBackend {
                 pid,
                 title,
                 display_id,
-                x: w.x().unwrap_or(0),
-                y: w.y().unwrap_or(0),
+                x,
+                y,
                 width,
                 height,
                 is_focused: w.is_focused().unwrap_or(false),
@@ -932,6 +941,71 @@ fn query_process_exe_name(pid: u32) -> Option<String> {
     }
 }
 
+fn exe_stem(name: &str) -> String {
+    let trimmed = name.trim();
+    trimmed
+        .strip_suffix(".exe")
+        .or_else(|| trimmed.strip_suffix(".EXE"))
+        .unwrap_or(trimmed)
+        .trim()
+        .to_string()
+}
+
+fn normalize_windows_app_name(raw_app_name: &str, process_name: &str) -> String {
+    let stem = exe_stem(process_name);
+    if !stem.is_empty() {
+        stem
+    } else {
+        raw_app_name.trim().to_string()
+    }
+}
+
+fn query_hwnd_bounds(hwnd: HWND) -> Option<(i32, i32, u32, u32)> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let dwm_hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&mut rect as *mut RECT).cast::<c_void>(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    if dwm_hr != 0 {
+        let ok = unsafe { GetWindowRect(hwnd, &mut rect) };
+        if ok == 0 {
+            return None;
+        }
+    }
+    let width = rect.right.saturating_sub(rect.left).max(0) as u32;
+    let height = rect.bottom.saturating_sub(rect.top).max(0) as u32;
+    Some((rect.left, rect.top, width, height))
+}
+
+fn monitor_id_for_rect(x: i32, y: i32, width: u32, height: u32) -> Option<u32> {
+    let cx = i64::from(x) + i64::from(width / 2);
+    let cy = i64::from(y) + i64::from(height / 2);
+    let monitors = xcap::Monitor::all().ok()?;
+    monitors.into_iter().find_map(|m| {
+        let mx = i64::from(m.x().ok()?);
+        let my = i64::from(m.y().ok()?);
+        let mw = i64::from(m.width().ok()?);
+        let mh = i64::from(m.height().ok()?);
+        if cx >= mx && cx < mx + mw && cy >= my && cy < my + mh {
+            m.id().ok()
+        } else {
+            None
+        }
+    })
+}
+
 fn window_info_from_hwnd(hwnd: HWND, is_focused: bool) -> Option<WindowInfo> {
     if hwnd.is_null() {
         return None;
@@ -949,34 +1023,10 @@ fn window_info_from_hwnd(hwnd: HWND, is_focused: bool) -> Option<WindowInfo> {
         String::new()
     };
 
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    let dwm_hr = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-            (&mut rect as *mut RECT).cast::<c_void>(),
-            size_of::<RECT>() as u32,
-        )
-    };
-    if dwm_hr != 0 {
-        unsafe {
-            GetWindowRect(hwnd, &mut rect);
-        }
-    }
-
-    let width = rect.right.saturating_sub(rect.left).max(0) as u32;
-    let height = rect.bottom.saturating_sub(rect.top).max(0) as u32;
+    let (x, y, width, height) = query_hwnd_bounds(hwnd).unwrap_or((0, 0, 0, 0));
     let process_name = query_process_exe_name(pid).unwrap_or_default();
-    let app_name = process_name
-        .strip_suffix(".exe")
-        .or_else(|| process_name.strip_suffix(".EXE"))
-        .unwrap_or(&process_name)
-        .to_string();
+    let app_name = normalize_windows_app_name("", &process_name);
+    let display_id = monitor_id_for_rect(x, y, width, height);
 
     Some(WindowInfo {
         window_id: hwnd as usize as u32,
@@ -984,9 +1034,9 @@ fn window_info_from_hwnd(hwnd: HWND, is_focused: bool) -> Option<WindowInfo> {
         process_name,
         pid,
         title,
-        display_id: None,
-        x: rect.left,
-        y: rect.top,
+        display_id,
+        x,
+        y,
         width,
         height,
         is_focused,

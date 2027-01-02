@@ -927,7 +927,26 @@ async fn fork_revert_account_and_recovery_flows() {
     assert!(is_default_thread_title("New Thread"));
     assert!(is_default_thread_title("New Chat"));
     assert!(is_default_thread_title("新对话"));
+    assert!(is_default_thread_title("新会话"));
     assert!(!is_default_thread_title("Fix OAuth bug"));
+    assert_eq!(
+        build_turn_auto_title("排查手机端标题更新问题", &[]),
+        Some("排查手机端标题更新问题".to_string())
+    );
+    assert_eq!(
+        build_turn_auto_title(
+            "",
+            &[AttachmentRef {
+                attachment_id: "att_1".into(),
+                name: "mobile_screenshot.png".into(),
+                path: "/tmp/mobile_screenshot.png".into(),
+                mime_type: "image/png".into(),
+                size_bytes: 128,
+            }]
+        ),
+        Some("mobile_screenshot.png".to_string())
+    );
+    assert_eq!(build_turn_auto_title("   \n  ", &[]), None);
 }
 
 #[tokio::test]

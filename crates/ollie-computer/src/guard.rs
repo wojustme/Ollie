@@ -371,11 +371,20 @@ impl SafetyGuard {
         match scope {
             ComputerScope::FullDesktop => true,
             ComputerScope::Paused => false,
-            ComputerScope::LockedWindow { window_id, pid, app_name, .. } => {
-                *window_id != 0 && *pid != 0 && !app_name.trim().is_empty()
-                    && window.window_id == *window_id
-                    && window.pid == *pid
-                    && window.app_name == *app_name
+            ComputerScope::LockedWindow {
+                window_id,
+                pid,
+                app_name,
+                ..
+            } => {
+                let target = normalize_app_identifier(app_name);
+                if *window_id == 0 || *pid == 0 || target.is_empty() {
+                    return false;
+                }
+                if window.window_id != *window_id || window.pid != *pid {
+                    return false;
+                }
+                app_identifier_matches_window(&target, window)
             }
             ComputerScope::LockedApp { app_name } => {
                 let target = normalize_app_identifier(app_name);
@@ -436,6 +445,55 @@ impl SafetyGuard {
             },
         }
     }
+}
+
+fn has_whole_identifier_token(haystack: &str, needle: &str) -> bool {
+    if needle.len() < 3 || haystack.len() <= needle.len() {
+        return false;
+    }
+    haystack
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|token| token == needle)
+}
+
+/// Match a normalized target app identifier against a window's `app_name` / `process_name`.
+///
+/// Supports case-insensitive `.exe`/`.app` normalization and Windows PE FileDescription vs
+/// executable stem differences (e.g., `"Google Chrome"` vs `"chrome.exe"` or `"Notepad"` vs
+/// `"notepad.exe"`) when `window_id` and `pid` have already matched.
+pub(crate) fn app_identifier_matches_window(normalized_target: &str, window: &WindowInfo) -> bool {
+    if normalized_target.is_empty() {
+        return false;
+    }
+    let w_app = normalize_app_identifier(&window.app_name);
+    let w_proc = normalize_app_identifier(&window.process_name);
+    if w_app == normalized_target || w_proc == normalized_target {
+        return true;
+    }
+    // Windows FileDescription (multi-word display name) vs exe stem token match
+    (!w_app.is_empty()
+        && (has_whole_identifier_token(normalized_target, &w_app)
+            || has_whole_identifier_token(&w_app, normalized_target)))
+        || (!w_proc.is_empty()
+            && (has_whole_identifier_token(normalized_target, &w_proc)
+                || has_whole_identifier_token(&w_proc, normalized_target)))
+}
+
+/// Compare two `WindowInfo` snapshots by durable OS window identity (`window_id`, `pid`,
+/// and normalized `app_name` / `process_name`), tolerating platform metadata differences
+/// such as `display_id` or Windows DWM extended frame rect borders.
+pub(crate) fn windows_have_same_identity(a: &WindowInfo, b: &WindowInfo) -> bool {
+    if a.window_id == 0 || a.pid == 0 || a.window_id != b.window_id || a.pid != b.pid {
+        return false;
+    }
+    let a_app = normalize_app_identifier(&a.app_name);
+    let a_proc = normalize_app_identifier(&a.process_name);
+    let b_app = normalize_app_identifier(&b.app_name);
+    let b_proc = normalize_app_identifier(&b.process_name);
+
+    (!a_proc.is_empty() && a_proc == b_proc)
+        || (!a_app.is_empty() && app_identifier_matches_window(&a_app, b))
+        || (!b_app.is_empty() && app_identifier_matches_window(&b_app, a))
 }
 
 fn is_password_manager(app_norm: &str, proc_norm: &str) -> bool {
@@ -779,6 +837,41 @@ mod tests {
             guard.check_scope(Some(&finder), &locked_app),
             Err(ComputerError::ScopeViolation { .. })
         ));
+    }
+
+    #[test]
+    fn locked_window_scope_handles_windows_file_description_and_exe_stem_variants() {
+        let guard = SafetyGuard::from_config(&base_config());
+
+        // Locked from list_windows (PE FileDescription "Google Chrome"), checked against
+        // window_info_from_hwnd (exe stem "chrome", process_name "chrome.exe", display_id None)
+        let locked_chrome = ComputerScope::LockedWindow {
+            window_id: 0x0012_3456,
+            pid: 4242,
+            app_name: "Google Chrome".into(),
+            title: "Docs".into(),
+        };
+        let mut hwnd_chrome = make_window(0x0012_3456, 4242, "chrome", "chrome.exe", "Docs");
+        hwnd_chrome.display_id = None;
+        assert!(guard.window_matches_scope(&hwnd_chrome, &locked_chrome));
+        assert!(guard.check_scope(Some(&hwnd_chrome), &locked_chrome).is_ok());
+
+        // Reverse direction: locked with exe stem "notepad.exe", checked against PE FileDescription
+        let locked_notepad = ComputerScope::LockedWindow {
+            window_id: 777,
+            pid: 888,
+            app_name: "notepad.exe".into(),
+            title: "Untitled".into(),
+        };
+        let listed_notepad = make_window(777, 888, "Notepad", "notepad.exe", "Untitled");
+        assert!(guard.window_matches_scope(&listed_notepad, &locked_notepad));
+
+        // Security must remain strict: different PID or unrelated app name still fails closed
+        let wrong_pid = make_window(0x0012_3456, 9999, "chrome", "chrome.exe", "Docs");
+        assert!(!guard.window_matches_scope(&wrong_pid, &locked_chrome));
+
+        let wrong_app = make_window(0x0012_3456, 4242, "notepad", "notepad.exe", "Docs");
+        assert!(!guard.window_matches_scope(&wrong_app, &locked_chrome));
     }
 
     #[test]

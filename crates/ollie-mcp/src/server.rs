@@ -1,5 +1,6 @@
 //! Async newline-delimited JSON-RPC 2.0 stdio MCP server.
 
+use crate::bridge::{read_line_limited, MAX_MCP_LINE_BYTES};
 use crate::protocol::{
     negotiate_protocol_version, JsonRpcResponse, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS,
     JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
@@ -7,8 +8,10 @@ use crate::protocol::{
 use crate::registry::{McpError, ToolRegistry};
 use ollie_core::AgentExecutionMode;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::sync::Arc;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::watch;
 use tracing::debug;
 
 /// Pure-Rust MCP JSON-RPC 2.0 server over newline-delimited stdio streams.
@@ -45,28 +48,168 @@ impl StdioMcpServer {
     /// Runs the MCP server loop over arbitrary async buffered reader/writer streams.
     ///
     /// Designed for zero-subprocess in-memory integration testing with `tokio::io::duplex`.
-    pub async fn serve_io<R, W>(&self, mut reader: R, mut writer: W) -> Result<(), McpError>
+    pub async fn serve_io<R, W>(&self, reader: R, writer: W) -> Result<(), McpError>
     where
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        let mut line = String::new();
+        let (_stop_tx, stop_rx) = watch::channel(());
+        self.serve_io_until(reader, writer, stop_rx).await
+    }
+
+    /// Runs the MCP server loop over `reader` / `writer` until EOF or `stop` signals shutdown.
+    ///
+    /// Enforces [`MAX_MCP_LINE_BYTES`] per JSON-RPC frame, responds promptly to `ping` even
+    /// while a `tools/call` is executing, and cancels in-flight or queued `tools/call` requests
+    /// upon receiving `notifications/cancelled`.
+    pub(crate) async fn serve_io_until<R, W>(
+        &self,
+        mut reader: R,
+        mut writer: W,
+        mut stop: watch::Receiver<()>,
+    ) -> Result<(), McpError>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut active_call: Option<(Value, tokio::task::JoinHandle<JsonRpcResponse>)> = None;
+        let mut pending_lines: VecDeque<String> = VecDeque::new();
+        let mut reader_eof = false;
+
         loop {
-            line.clear();
-            let read = reader.read_line(&mut line).await?;
-            if read == 0 {
-                break;
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+            while active_call.is_none() {
+                let Some(next_line) = pending_lines.pop_front() else {
+                    break;
+                };
+                if let Some((id, params)) = parse_tools_call_request(&next_line) {
+                    let registry = Arc::clone(&self.registry);
+                    let mode = self.execution_mode;
+                    let req_id = id.clone();
+                    let handle = tokio::spawn(async move {
+                        execute_tools_call(&registry, mode, req_id, params.as_ref()).await
+                    });
+                    active_call = Some((id, handle));
+                    break;
+                }
+                if let Some(response) = self.handle_line(&next_line).await {
+                    write_jsonrpc_response(&mut writer, &response).await?;
+                }
             }
 
-            if let Some(response) = self.handle_line(trimmed).await {
-                let encoded = serde_json::to_string(&response)?;
-                writer.write_all(encoded.as_bytes()).await?;
-                writer.write_all(b"\n").await?;
-                writer.flush().await?;
+            if reader_eof && active_call.is_none() && pending_lines.is_empty() {
+                break;
+            }
+
+            enum LoopEvent {
+                Stop,
+                CallFinished(Result<JsonRpcResponse, tokio::task::JoinError>),
+                ReadLine(std::io::Result<Option<String>>),
+            }
+
+            let event = if let Some((_, ref mut handle)) = active_call {
+                if reader_eof {
+                    tokio::select! {
+                        biased;
+                        _ = stop.changed() => LoopEvent::Stop,
+                        res = handle => LoopEvent::CallFinished(res),
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = stop.changed() => LoopEvent::Stop,
+                        res = handle => LoopEvent::CallFinished(res),
+                        line = read_line_limited(&mut reader, MAX_MCP_LINE_BYTES) => LoopEvent::ReadLine(line),
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => LoopEvent::Stop,
+                    line = read_line_limited(&mut reader, MAX_MCP_LINE_BYTES) => LoopEvent::ReadLine(line),
+                }
+            };
+
+            match event {
+                LoopEvent::Stop => {
+                    if let Some((_, handle)) = active_call.take() {
+                        handle.abort();
+                    }
+                    break;
+                }
+                LoopEvent::CallFinished(res) => {
+                    active_call = None;
+                    if let Ok(response) = res {
+                        write_jsonrpc_response(&mut writer, &response).await?;
+                    }
+                }
+                LoopEvent::ReadLine(Ok(None)) => {
+                    reader_eof = true;
+                }
+                LoopEvent::ReadLine(Err(err)) => {
+                    if let Some((_, handle)) = active_call.take() {
+                        handle.abort();
+                    }
+                    return Err(McpError::Io(err));
+                }
+                LoopEvent::ReadLine(Ok(Some(raw))) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+
+                    // Handle fast-path control messages immediately even while a tool is running.
+                    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+                        if let Some(method) = obj.get("method").and_then(Value::as_str) {
+                            match method {
+                                "notifications/cancelled" => {
+                                    if let Some(cancel_id) =
+                                        obj.get("params").and_then(|p| p.get("requestId"))
+                                    {
+                                        if active_call
+                                            .as_ref()
+                                            .is_some_and(|(id, _)| id == cancel_id)
+                                        {
+                                            if let Some((_, handle)) = active_call.take() {
+                                                handle.abort();
+                                            }
+                                        }
+                                        pending_lines.retain(|queued| {
+                                            parse_tools_call_request(queued)
+                                                .map(|(id, _)| &id != cancel_id)
+                                                .unwrap_or(true)
+                                        });
+                                    }
+                                    continue;
+                                }
+                                "ping" => {
+                                    if let Some(id) = obj.get("id").cloned() {
+                                        let pong = JsonRpcResponse::success(id, json!({}));
+                                        write_jsonrpc_response(&mut writer, &pong).await?;
+                                    }
+                                    continue;
+                                }
+                                "notifications/initialized" | "initialized" => {
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    if active_call.is_some() {
+                        pending_lines.push_back(trimmed.to_string());
+                    } else if let Some((id, params)) = parse_tools_call_request(trimmed) {
+                        let registry = Arc::clone(&self.registry);
+                        let mode = self.execution_mode;
+                        let req_id = id.clone();
+                        let handle = tokio::spawn(async move {
+                            execute_tools_call(&registry, mode, req_id, params.as_ref()).await
+                        });
+                        active_call = Some((id, handle));
+                    } else if let Some(response) = self.handle_line(trimmed).await {
+                        write_jsonrpc_response(&mut writer, &response).await?;
+                    }
+                }
             }
         }
         Ok(())
@@ -172,60 +315,88 @@ impl StdioMcpServer {
     }
 
     async fn handle_tools_call(&self, id: Value, params: Option<&Value>) -> JsonRpcResponse {
-        let Some(params_obj) = params.and_then(Value::as_object) else {
+        execute_tools_call(&self.registry, self.execution_mode, id, params).await
+    }
+}
+
+async fn write_jsonrpc_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: &JsonRpcResponse,
+) -> Result<(), McpError> {
+    let encoded = serde_json::to_string(response)?;
+    writer.write_all(encoded.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+fn parse_tools_call_request(raw_line: &str) -> Option<(Value, Option<Value>)> {
+    let Value::Object(obj) = serde_json::from_str::<Value>(raw_line).ok()? else {
+        return None;
+    };
+    if obj.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return None;
+    }
+    let id = obj.get("id")?.clone();
+    let params = obj.get("params").cloned();
+    Some((id, params))
+}
+
+async fn execute_tools_call(
+    registry: &ToolRegistry,
+    execution_mode: AgentExecutionMode,
+    id: Value,
+    params: Option<&Value>,
+) -> JsonRpcResponse {
+    let Some(params_obj) = params.and_then(Value::as_object) else {
+        return JsonRpcResponse::error(
+            id,
+            JSONRPC_INVALID_PARAMS,
+            "Invalid params: expected JSON object with 'name'",
+        );
+    };
+
+    let Some(tool_name) = params_obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return JsonRpcResponse::error(
+            id,
+            JSONRPC_INVALID_PARAMS,
+            "Invalid params: missing non-empty string 'name'",
+        );
+    };
+
+    let arguments = match params_obj.get("arguments") {
+        None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+        Some(val @ Value::Object(_)) => val.clone(),
+        Some(_) => {
             return JsonRpcResponse::error(
                 id,
                 JSONRPC_INVALID_PARAMS,
-                "Invalid params: expected JSON object with 'name'",
+                "Invalid params: 'arguments' must be a JSON object",
             );
-        };
-
-        let Some(tool_name) = params_obj
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return JsonRpcResponse::error(
-                id,
-                JSONRPC_INVALID_PARAMS,
-                "Invalid params: missing non-empty string 'name'",
-            );
-        };
-
-        let arguments = match params_obj.get("arguments") {
-            None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
-            Some(val @ Value::Object(_)) => val.clone(),
-            Some(_) => {
-                return JsonRpcResponse::error(
-                    id,
-                    JSONRPC_INVALID_PARAMS,
-                    "Invalid params: 'arguments' must be a JSON object",
-                );
-            }
-        };
-
-        match self
-            .registry
-            .call_tool(tool_name, arguments, self.execution_mode)
-            .await
-        {
-            Ok(output) => match serde_json::to_value(output) {
-                Ok(val) => JsonRpcResponse::success(id, val),
-                Err(err) => JsonRpcResponse::error(
-                    id,
-                    JSONRPC_INTERNAL_ERROR,
-                    format!("Failed to serialize tool output: {err}"),
-                ),
-            },
-            Err(McpError::UnknownTool(name)) => {
-                JsonRpcResponse::error(id, JSONRPC_INVALID_PARAMS, format!("Unknown tool: {name}"))
-            }
-            Err(McpError::InvalidParams(msg)) => {
-                JsonRpcResponse::error(id, JSONRPC_INVALID_PARAMS, msg)
-            }
-            Err(err) => JsonRpcResponse::error(id, JSONRPC_INTERNAL_ERROR, err.to_string()),
         }
+    };
+
+    match registry.call_tool(tool_name, arguments, execution_mode).await {
+        Ok(output) => match serde_json::to_value(output) {
+            Ok(val) => JsonRpcResponse::success(id, val),
+            Err(err) => JsonRpcResponse::error(
+                id,
+                JSONRPC_INTERNAL_ERROR,
+                format!("Failed to serialize tool output: {err}"),
+            ),
+        },
+        Err(McpError::UnknownTool(name)) => {
+            JsonRpcResponse::error(id, JSONRPC_INVALID_PARAMS, format!("Unknown tool: {name}"))
+        }
+        Err(McpError::InvalidParams(msg)) => {
+            JsonRpcResponse::error(id, JSONRPC_INVALID_PARAMS, msg)
+        }
+        Err(err) => JsonRpcResponse::error(id, JSONRPC_INTERNAL_ERROR, err.to_string()),
     }
 }
 
@@ -235,7 +406,7 @@ mod tests {
     use crate::protocol::{ToolAnnotations, ToolCallOutput, ToolSpec};
     use crate::registry::McpTool;
     use async_trait::async_trait;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     struct EchoTool;
 
@@ -468,5 +639,86 @@ mod tests {
         // -32602 Missing params
         assert_eq!(responses[7]["id"], 7);
         assert_eq!(responses[7]["error"]["code"], JSONRPC_INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn stdio_server_responds_to_ping_and_cancels_inflight_tool_call() {
+        struct SlowTool;
+        #[async_trait]
+        impl McpTool for SlowTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "slow_op".to_string(),
+                    description: "Sleeps for a long time".to_string(),
+                    input_schema: json!({"type": "object", "properties": {}}),
+                    annotations: ToolAnnotations::read_only(),
+                }
+            }
+            async fn call(&self, _args: Value) -> ToolCallOutput {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                ToolCallOutput::text("done")
+            }
+        }
+
+        let mut reg = build_test_registry();
+        reg.register_tool(Arc::new(SlowTool));
+        let server = StdioMcpServer::new("ollie-test-mcp", "1.1.0", reg, AgentExecutionMode::Auto);
+        let (mut client_to_server, server_read) = tokio::io::duplex(64 * 1024);
+        let (server_write, client_from_server) = tokio::io::duplex(64 * 1024);
+
+        let srv_task = tokio::spawn(async move {
+            server
+                .serve_io(BufReader::new(server_read), server_write)
+                .await
+                .unwrap();
+        });
+
+        let mut reader = BufReader::new(client_from_server).lines();
+
+        // Start a 30s slow tool call (id = 100)
+        client_to_server
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"tools/call\",\"params\":{\"name\":\"slow_op\"}}\n")
+            .await
+            .unwrap();
+        // Send ping while slow_op is still running
+        client_to_server
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        client_to_server.flush().await.unwrap();
+
+        let ping_reply_raw =
+            tokio::time::timeout(std::time::Duration::from_secs(2), reader.next_line())
+                .await
+                .expect("ping must not stall behind slow tool")
+                .unwrap()
+                .unwrap();
+        let ping_reply: Value = serde_json::from_str(&ping_reply_raw).unwrap();
+        assert_eq!(ping_reply["id"], "p1");
+        assert_eq!(ping_reply["result"], json!({}));
+
+        // Cancel id = 100, then send a fast echo_read (id = 101)
+        client_to_server
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":100}}\n")
+            .await
+            .unwrap();
+        client_to_server
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"echo_read\",\"arguments\":{\"text\":\"after-cancel\"}}}\n")
+            .await
+            .unwrap();
+        client_to_server.shutdown().await.unwrap();
+        drop(client_to_server);
+
+        let echo_raw = tokio::time::timeout(std::time::Duration::from_secs(2), reader.next_line())
+            .await
+            .expect("tool after cancellation must execute promptly")
+            .unwrap()
+            .unwrap();
+        let echo_val: Value = serde_json::from_str(&echo_raw).unwrap();
+        assert_eq!(echo_val["id"], 101);
+        assert_eq!(echo_val["result"]["content"][0]["text"], "echo:after-cancel");
+
+        assert!(reader.next_line().await.unwrap().is_none());
+        srv_task.await.unwrap();
     }
 }

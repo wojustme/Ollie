@@ -9,6 +9,7 @@ use crate::chrome_extension::{
     inspect_chromium_installations, inspect_native_messaging_registrations_for_engine,
     sync_bundled_extension, sync_native_messaging_manifests, BUILTIN_EXTENSION_ID,
 };
+use crate::mcp::BridgeTokenFile;
 use crate::{OllieEngine, BUILTIN_BROWSER_MCP_ID};
 use ollie_agents::ResolvedMcpServer;
 use ollie_browser::{
@@ -50,7 +51,7 @@ pub(super) struct ActiveChrome {
     extension_ctrl: Option<mpsc::Sender<Value>>,
     client: Arc<CdpClient>,
     selected: Option<String>,
-    bridges: HashMap<AgentExecutionMode, BrowserBridge>,
+    bridges: HashMap<AgentExecutionMode, (BrowserBridge, BridgeTokenFile)>,
 }
 
 impl Drop for ActiveChrome {
@@ -167,23 +168,22 @@ impl ActiveChrome {
         &mut self,
         paths: &OlliePaths,
         mode: AgentExecutionMode,
-    ) -> std::io::Result<&BrowserBridge> {
+    ) -> std::io::Result<&(BrowserBridge, BridgeTokenFile)> {
         use std::collections::hash_map::Entry;
-        let bridge = match self.bridges.entry(mode) {
+        let pair = match self.bridges.entry(mode) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let mut config = BrowserConfig::from_browser_dir(paths.browser_dir());
                 config.preferred_target_id = self.selected.clone();
                 config.auto_create_tab =
                     self.source == ChromeConnectionSource::Extension && self.selected.is_none();
-                entry.insert(BrowserBridge::start(
-                    config,
-                    self.client.as_ref().clone(),
-                    mode,
-                )?)
+                let bridge = BrowserBridge::start(config, self.client.as_ref().clone(), mode)?;
+                let token_file =
+                    BridgeTokenFile::create("ollie-browser-tok-", bridge.session_token())?;
+                entry.insert((bridge, token_file))
             }
         };
-        Ok(bridge)
+        Ok(pair)
     }
 
     fn send_extension_config(&self, locale: &str, group_new_tabs: bool) {
@@ -307,7 +307,7 @@ impl ChromeSession {
             return;
         }
         match session.bridge(paths, mode) {
-            Ok(bridge) => {
+            Ok((bridge, token_file)) => {
                 // Use the same executable as the desktop to avoid mismatched relay versions.
                 if let Ok(exe) = std::env::current_exe() {
                     server.command = exe.to_string_lossy().into_owned();
@@ -316,7 +316,11 @@ impl ChromeSession {
                         "--browser-bridge".into(),
                         bridge.address().into(),
                     ];
-                    server.env = [bridge.relay_env()].into();
+                    server.env = [(
+                        ollie_mcp::BROWSER_BRIDGE_TOKEN_FILE_ENV.into(),
+                        token_file.path_str(),
+                    )]
+                    .into();
                     servers.insert(index, server);
                 }
             }

@@ -67,9 +67,28 @@ function Elapsed({ turn }: { turn: TurnRecord }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!live) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
+    let timer: number | null = null;
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const start = () => {
+      if (timer !== null || document.hidden) return;
+      setNow(Date.now());
+      timer = window.setInterval(() => setNow(Date.now()), 1000);
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+    start();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [live, turn.startedAt]);
   const duration = formatTurnDuration(turn.startedAt, live ? null : turn.completedAt, locale, live ? now : undefined);
   if (!duration) return null;

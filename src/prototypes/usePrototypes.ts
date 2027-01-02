@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PrototypeSummary, TurnRecord } from "../ipc/generated";
 import { listPrototypes } from "../ipc/commands";
 import { errorMessage } from "../ipc/errors";
@@ -28,7 +28,38 @@ export function usePrototypes(threadId: string | null, turns: readonly TurnRecor
   });
   const [retry, setRetry] = useState(0);
   const liveRev = useStoreSelector(s => (threadId ? s.prototypeRevisionByThread[threadId] ?? 0 : 0));
-  const key = prototypeRefreshKey(turns);
+  const refreshKeyRef = useRef<{ turns: readonly TurnRecord[]; key: string } | null>(null);
+  const key = useMemo(() => {
+    const prev = refreshKeyRef.current;
+    if (prev) {
+      if (prev.turns === turns) return prev.key;
+      const len = turns.length;
+      if (len > 0 && prev.turns.length === len) {
+        const prevLast = prev.turns[len - 1]!;
+        const nextLast = turns[len - 1]!;
+        if (
+          prevLast.turnId === nextLast.turnId &&
+          prevLast.status === nextLast.status &&
+          prevLast.toolCalls === nextLast.toolCalls
+        ) {
+          let prefixSame = true;
+          for (let i = 0; i < len - 1; i++) {
+            if (prev.turns[i] !== turns[i]) {
+              prefixSame = false;
+              break;
+            }
+          }
+          if (prefixSame) {
+            refreshKeyRef.current = { turns, key: prev.key };
+            return prev.key;
+          }
+        }
+      }
+    }
+    const nextKey = prototypeRefreshKey(turns);
+    refreshKeyRef.current = { turns, key: nextKey };
+    return nextKey;
+  }, [turns]);
   const lastTurn = turns.at(-1)?.turnId;
   useEffect(() => {
     if (!threadId) {
@@ -144,11 +175,15 @@ export function usePrototypes(threadId: string | null, turns: readonly TurnRecor
 
   const latestItem = latestByPrototype[0] ?? null;
 
-  return {
+  const error = same ? snapshot.error : null;
+  const panel = same ? snapshot.panel : null;
+  const target = targets[0] ?? null;
+
+  return useMemo(() => ({
     items,
-    error: same ? snapshot.error : null,
-    panel: same ? snapshot.panel : null,
-    target: targets[0] ?? null,
+    error,
+    panel,
+    target,
     targets,
     latestByPrototype,
     latestItem,
@@ -159,5 +194,20 @@ export function usePrototypes(threadId: string | null, turns: readonly TurnRecor
     removeTarget,
     clearTargets,
     reload,
-  };
+  }), [
+    items,
+    error,
+    panel,
+    target,
+    targets,
+    latestByPrototype,
+    latestItem,
+    open,
+    select,
+    setTargets,
+    addTarget,
+    removeTarget,
+    clearTargets,
+    reload,
+  ]);
 }

@@ -600,4 +600,196 @@ describe("CdpRouter browser & session routing", () => {
 
     router.dispose();
   });
+
+  it("detaches immediately if detachAll or Target.detachFromTarget races an in-flight attach", async () => {
+    const mock = createMockChrome([
+      { id: 50, title: "Slow Attach A", url: "https://a.example.com" },
+      { id: 51, title: "Slow Attach B", url: "https://b.example.com" },
+    ]);
+
+    /** @type {Map<number, () => void>} */
+    const releaseAttach = new Map();
+    const origAttach = mock.chromeApi.debugger.attach;
+    mock.chromeApi.debugger.attach = async (target, version) => {
+      await new Promise((resolve) => {
+        releaseAttach.set(target.tabId, () => resolve(undefined));
+      });
+      return origAttach(target, version);
+    };
+
+    const events = [];
+    const router = new CdpRouter({
+      chromeApi: mock.chromeApi,
+      sendEvent: (e) => events.push(e),
+      idleTimeoutMs: 5000,
+    });
+    router.registerChromeListeners();
+
+    // Case 1: detachAll() while attach is in flight on tab 50
+    const attachA = router.handleMessage({
+      id: 1,
+      method: "Target.attachToTarget",
+      params: { targetId: "tab-50", flatten: true },
+    });
+    // Wait until attach is blocked inside chrome.debugger.attach
+    while (!releaseAttach.has(50)) {
+      await sleep(5);
+    }
+    const detachAllPromise = router.detachAll();
+    releaseAttach.get(50)?.();
+
+    const attachARes = await attachA;
+    await detachAllPromise;
+    assert.ok(attachARes.error, "attach raced by detachAll must abort");
+    assert.equal(mock.attachedTabs.has(50), false, "tab 50 must be detached immediately");
+    assert.equal(router.getAttachedTabCount(), 0);
+    assert.equal(router.getSessionCount(), 0);
+
+    // Case 2: Target.detachFromTarget while attach is in flight on tab 51
+    const attachB = router.handleMessage({
+      id: 2,
+      method: "Target.attachToTarget",
+      params: { targetId: "tab-51", flatten: true },
+    });
+    while (!releaseAttach.has(51)) {
+      await sleep(5);
+    }
+    // Find the sessionId just registered before attach completed by targeting ext-sess-2
+    const detachB = router.handleMessage({
+      id: 3,
+      method: "Target.detachFromTarget",
+      params: { sessionId: "ext-sess-2" },
+    });
+    releaseAttach.get(51)?.();
+
+    const [attachBRes, detachBRes] = await Promise.all([attachB, detachB]);
+    assert.ok(attachBRes.error, "attach raced by Target.detachFromTarget must abort");
+    assert.equal(detachBRes.error, undefined);
+    assert.equal(mock.attachedTabs.has(51), false, "tab 51 must be detached immediately");
+    assert.equal(router.getAttachedTabCount(), 0);
+
+    router.dispose();
+  });
+
+  it("serializes idle auto-detach with concurrent re-attach without overlapping debugger calls", async () => {
+    const mock = createMockChrome([
+      { id: 60, title: "Idle Race", url: "https://idle.example.com" },
+    ]);
+
+    /** @type {(() => void) | null} */
+    let releaseDetach = null;
+    const origDetach = mock.chromeApi.debugger.detach;
+    mock.chromeApi.debugger.detach = async (target) => {
+      await new Promise((resolve) => {
+        releaseDetach = () => resolve(undefined);
+      });
+      return origDetach(target);
+    };
+
+    const router = new CdpRouter({
+      chromeApi: mock.chromeApi,
+      sendEvent: () => {},
+      idleTimeoutMs: 30,
+    });
+    router.registerChromeListeners();
+
+    const attached = await router.handleMessage({
+      id: 1,
+      method: "Target.attachToTarget",
+      params: { targetId: "tab-60", flatten: true },
+    });
+    const sid = attached.result.sessionId;
+
+    // Wait until idle detach enters chrome.debugger.detach and blocks
+    while (!releaseDetach) {
+      await sleep(10);
+    }
+
+    // Issue a command while idle detach is STILL in-flight!
+    const evalPromise = router.handleMessage({
+      id: 2,
+      method: "Runtime.evaluate",
+      params: { expression: "42" },
+      sessionId: sid,
+    });
+    await sleep(10);
+    // Attach must NOT have started while detach is still in-flight
+    assert.equal(mock.calls.attach.length, 1);
+
+    releaseDetach();
+    const evalRes = await evalPromise;
+    assert.equal(evalRes.error, undefined, `unexpected error: ${JSON.stringify(evalRes.error)}`);
+    assert.equal(evalRes.result.echoMethod, "Runtime.evaluate");
+    assert.equal(mock.calls.attach.length, 2);
+    assert.equal(router.isTabDebuggerAttached(60), true);
+
+    router.dispose();
+  });
+
+  it("resets lazyPending cleanly if attach fails while tab remains on chrome://newtab/", async () => {
+    const mock = createMockChrome([
+      { id: 70, title: "New Tab", url: "chrome://newtab/" },
+    ]);
+
+    // Simulate tabs.update failing to navigate away from chrome://newtab/ on the first attempt
+    let blockFirstNav = true;
+    const origUpdate = mock.chromeApi.tabs.update;
+    mock.chromeApi.tabs.update = async (tabId, props) => {
+      if (blockFirstNav && props.url) {
+        blockFirstNav = false;
+        const tab = mock.tabs.get(tabId);
+        // Stay on chrome://newtab/ and emit complete so wait finishes immediately
+        mock.chromeApi.tabs.onUpdated.emit(
+          tabId,
+          { url: "chrome://newtab/", status: "complete" },
+          { ...tab },
+        );
+        return { ...tab };
+      }
+      return origUpdate(tabId, props);
+    };
+
+    const router = new CdpRouter({
+      chromeApi: mock.chromeApi,
+      sendEvent: () => {},
+      idleTimeoutMs: 5000,
+    });
+    router.registerChromeListeners();
+
+    const attached = await router.handleMessage({
+      id: 1,
+      method: "Target.attachToTarget",
+      params: { targetId: "tab-70", flatten: true },
+    });
+    const sid = attached.result.sessionId;
+
+    // First Page.navigate fails because tab stayed on chrome://newtab/
+    const nav1 = await router.handleMessage({
+      id: 2,
+      method: "Page.navigate",
+      params: { url: "https://example.com" },
+      sessionId: sid,
+    });
+    assert.ok(nav1.error, "first navigate should fail while stuck on chrome://newtab/");
+
+    // Because lazyPending was cleanly restored, Page.enable still works lazily
+    // and a second Page.navigate succeeds cleanly!
+    const reEnable = await router.handleMessage({
+      id: 3,
+      method: "Page.enable",
+      sessionId: sid,
+    });
+    assert.equal(reEnable.error, undefined);
+
+    const nav2 = await router.handleMessage({
+      id: 4,
+      method: "Page.navigate",
+      params: { url: "https://example.com" },
+      sessionId: sid,
+    });
+    assert.equal(nav2.error, undefined);
+    assert.equal(router.isTabDebuggerAttached(70), true);
+
+    router.dispose();
+  });
 });

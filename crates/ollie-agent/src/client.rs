@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, time::Duration};
 
 pub const MAX_TOOLS: usize = 8;
+const MAX_TOOL_ARG_BYTES: usize = 128 * 1024;
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * MAX_EVENT_BYTES;
 
@@ -359,6 +360,9 @@ impl Parser {
         usage: &mut Option<TokenUsage>,
     ) -> Result<(String, bool), String> {
         if data.trim_ascii() == b"[DONE]" {
+            if !matches!(self, Self::Chat(_)) {
+                return Err("Model stream ended unexpectedly.".into());
+            }
             return Ok((String::new(), true));
         }
         let mut event: Value =
@@ -398,6 +402,11 @@ impl Parser {
                     }
                     for part in delta["tool_calls"].as_array().into_iter().flatten() {
                         let idx = part["index"].as_u64().unwrap_or(0);
+                        if !acc.calls.contains_key(&idx) && acc.calls.len() >= MAX_TOOLS {
+                            return Err(format!(
+                                "Model requested more than {MAX_TOOLS} tool calls in one step."
+                            ));
+                        }
                         let call = acc.calls.entry(idx).or_default();
                         if let Some(id) = part["id"].as_str() {
                             if call.id != id {
@@ -408,6 +417,9 @@ impl Parser {
                             call.name.push_str(n);
                         }
                         if let Some(a) = part["function"]["arguments"].as_str() {
+                            if call.arguments.len() + a.len() > MAX_TOOL_ARG_BYTES {
+                                return Err("Tool call arguments exceeded safety size limit.".into());
+                            }
                             call.arguments.push_str(a);
                         }
                     }
@@ -515,6 +527,12 @@ impl Parser {
                             match (blk["type"].as_str(), delta["type"].as_str()) {
                                 (Some("tool_use"), Some("input_json_delta")) => {
                                     if let Some(p) = delta["partial_json"].as_str() {
+                                        if acc.args.len() + p.len() > MAX_TOOL_ARG_BYTES {
+                                            return Err(
+                                                "Tool call arguments exceeded safety size limit."
+                                                    .into(),
+                                            );
+                                        }
                                         acc.args.push_str(p);
                                     }
                                 }
@@ -553,15 +571,34 @@ impl Parser {
                     "content_block_stop" => {
                         if let Some(mut blk) = acc.active.take() {
                             if blk["type"] == "tool_use" {
+                                if acc.calls.len() >= MAX_TOOLS {
+                                    return Err(format!(
+                                        "Model requested more than {MAX_TOOLS} tool calls in one step."
+                                    ));
+                                }
                                 if !acc.args.is_empty() {
-                                    blk["input"] = serde_json::from_str(&acc.args)
-                                        .unwrap_or_else(|_| json!({}));
+                                    let parsed: Value = serde_json::from_str(&acc.args).map_err(
+                                        |_| "Malformed JSON in Anthropic tool_use arguments.",
+                                    )?;
+                                    if !parsed.is_object() {
+                                        return Err(
+                                            "Anthropic tool_use input must be a JSON object."
+                                                .into(),
+                                        );
+                                    }
+                                    blk["input"] = parsed;
                                     acc.args.clear();
+                                }
+                                let arguments = blk["input"].to_string();
+                                if arguments.len() > MAX_TOOL_ARG_BYTES {
+                                    return Err(
+                                        "Tool call arguments exceeded safety size limit.".into(),
+                                    );
                                 }
                                 acc.calls.push(Call {
                                     id: blk["id"].as_str().unwrap_or_default().to_owned(),
                                     name: blk["name"].as_str().unwrap_or_default().to_owned(),
-                                    arguments: blk["input"].to_string(),
+                                    arguments,
                                 });
                             }
                             acc.blocks.push(blk);
@@ -591,6 +628,21 @@ impl Parser {
                 for cand in event["candidates"].as_array().into_iter().flatten() {
                     for part in cand["content"]["parts"].as_array().into_iter().flatten() {
                         if let Some(call) = part.get("functionCall") {
+                            if acc.calls.len() >= MAX_TOOLS {
+                                return Err(format!(
+                                    "Model requested more than {MAX_TOOLS} tool calls in one step."
+                                ));
+                            }
+                            let arguments = if call["args"].is_null() {
+                                "{}".into()
+                            } else {
+                                call["args"].to_string()
+                            };
+                            if arguments.len() > MAX_TOOL_ARG_BYTES {
+                                return Err(
+                                    "Tool call arguments exceeded safety size limit.".into(),
+                                );
+                            }
                             let id = call["id"]
                                 .as_str()
                                 .map(str::to_owned)
@@ -598,11 +650,7 @@ impl Parser {
                             acc.calls.push(Call {
                                 id,
                                 name: call["name"].as_str().unwrap_or_default().to_owned(),
-                                arguments: if call["args"].is_null() {
-                                    "{}".into()
-                                } else {
-                                    call["args"].to_string()
-                                },
+                                arguments,
                             });
                         } else if let Some(t) = part["text"].as_str() {
                             if part["thought"] != true {
@@ -626,7 +674,7 @@ impl Parser {
     }
 
     fn finish(self, full_text: &str) -> Result<(Vec<Call>, Vec<Value>), String> {
-        match self {
+        let (calls, replay) = match self {
             Self::Chat(acc) => {
                 if acc.calls.is_empty() {
                     return Ok((vec![], vec![]));
@@ -643,7 +691,7 @@ impl Parser {
                 if !acc.details.is_empty() {
                     msg["reasoning_details"] = Value::Array(acc.details);
                 }
-                Ok((calls, vec![msg]))
+                (calls, vec![msg])
             }
             Self::Responses(acc) => {
                 if let Some(err) = acc.error {
@@ -661,29 +709,49 @@ impl Parser {
                     }
                     replay.push(item);
                 }
-                Ok((calls, replay))
+                (calls, replay)
             }
             Self::Anthropic(acc) => {
                 if acc.calls.is_empty() {
-                    Ok((vec![], vec![]))
+                    (vec![], vec![])
                 } else {
-                    Ok((
+                    (
                         acc.calls,
                         vec![json!({"role": "assistant", "content": acc.blocks})],
-                    ))
+                    )
                 }
             }
             Self::Google(acc) => {
                 if let Some(err) = acc.error {
                     return Err(err);
                 }
-                Ok((
-                    acc.calls,
-                    vec![json!({"role": "model", "parts": acc.parts})],
-                ))
+                (acc.calls, vec![json!({"role": "model", "parts": acc.parts})])
+            }
+        };
+        if calls.len() > MAX_TOOLS {
+            return Err(format!(
+                "Model requested more than {MAX_TOOLS} tool calls in one step."
+            ));
+        }
+        for call in &calls {
+            if call.arguments.len() > MAX_TOOL_ARG_BYTES {
+                return Err("Tool call arguments exceeded safety size limit.".into());
             }
         }
+        Ok((calls, replay))
     }
+}
+
+fn validate_google_model_id(model: &str) -> Result<&str, String> {
+    let id = model.trim();
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("Invalid Google model ID.".into());
+    }
+    Ok(id)
 }
 
 pub async fn stream_completion<F>(
@@ -700,7 +768,8 @@ where
         LlmProtocol::OpenaiResponses => "responses".to_owned(),
         LlmProtocol::AnthropicMessages => "messages".to_owned(),
         LlmProtocol::GoogleGenerativeAi => {
-            format!("models/{}:streamGenerateContent?alt=sse", cfg.model)
+            let id = validate_google_model_id(&cfg.model)?;
+            format!("models/{id}:streamGenerateContent?alt=sse")
         }
     };
     let url = format!("{}/{endpoint}", cfg.base_url.trim_end_matches('/'));
@@ -760,11 +829,169 @@ where
             }
         }
     }
-    let (calls, replay) = parser.finish(&full_text)?;
-    Ok(StreamReply {
-        text: full_text,
-        calls,
-        replay,
-        usage,
-    })
+    Err("Model stream ended unexpectedly before completion.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ollie_core::AgentExecutionMode;
+    use std::path::PathBuf;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn serve_once(sse_body: String) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16384];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    sse_body.len(),
+                    sse_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn cfg_for(protocol: LlmProtocol, base_url: String, model: &str) -> StandaloneConfig {
+        StandaloneConfig {
+            protocol,
+            base_url,
+            api_key: "test-key".into(),
+            model: model.into(),
+            effort: None,
+            mode: AgentExecutionMode::Supervised,
+            cwd: PathBuf::from("."),
+            max_tokens: 1024,
+            deepseek: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn premature_eof_returns_error_instead_of_truncated_ok() {
+        let truncated_sse = format!(
+            "data: {}\n\n",
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": { "content": "partial answer" }
+                }]
+            })
+        );
+        let (base_url, server) = serve_once(truncated_sse).await;
+        let http = build_http_client().unwrap();
+        let cfg = cfg_for(LlmProtocol::OpenaiCompletions, base_url, "gpt-test");
+        let err = stream_completion(&http, &cfg, &json!({}), |_| {})
+            .await
+            .unwrap_err();
+        server.abort();
+        assert!(err.contains("ended unexpectedly"), "got: {err}");
+    }
+
+    #[test]
+    fn anthropic_malformed_tool_json_returns_error() {
+        let mut parser = Parser::new(LlmProtocol::AnthropicMessages);
+        let mut usage = None;
+        let start = json!({
+            "type": "content_block_start",
+            "content_block": { "type": "tool_use", "id": "tu_1", "name": "ollie_tool_edit_file", "input": {} }
+        });
+        let delta = json!({
+            "type": "content_block_delta",
+            "delta": { "type": "input_json_delta", "partial_json": "{\"path\": invalid" }
+        });
+        let stop = json!({ "type": "content_block_stop" });
+
+        parser
+            .accept(start.to_string().as_bytes(), &mut usage)
+            .unwrap();
+        parser
+            .accept(delta.to_string().as_bytes(), &mut usage)
+            .unwrap();
+        let err = parser
+            .accept(stop.to_string().as_bytes(), &mut usage)
+            .unwrap_err();
+        assert!(err.contains("Malformed JSON"), "got: {err}");
+    }
+
+    #[test]
+    fn parser_enforces_max_tools_and_argument_size_cap() {
+        let mut parser = Parser::new(LlmProtocol::OpenaiCompletions);
+        let mut usage = None;
+        for idx in 0..MAX_TOOLS {
+            let chunk = json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": idx,
+                            "id": format!("call_{idx}"),
+                            "function": { "name": "ollie_tool_read_file", "arguments": "{}" }
+                        }]
+                    }
+                }]
+            });
+            parser
+                .accept(chunk.to_string().as_bytes(), &mut usage)
+                .unwrap();
+        }
+        let overflow = json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": MAX_TOOLS,
+                        "id": "call_extra",
+                        "function": { "name": "ollie_tool_read_file", "arguments": "{}" }
+                    }]
+                }
+            }]
+        });
+        let err = parser
+            .accept(overflow.to_string().as_bytes(), &mut usage)
+            .unwrap_err();
+        assert!(err.contains("tool calls"), "got: {err}");
+
+        let mut arg_parser = Parser::new(LlmProtocol::OpenaiCompletions);
+        let big = "a".repeat(MAX_TOOL_ARG_BYTES + 1);
+        let big_chunk = json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_big",
+                        "function": { "name": "ollie_tool_create_file", "arguments": big }
+                    }]
+                }
+            }]
+        });
+        let arg_err = arg_parser
+            .accept(big_chunk.to_string().as_bytes(), &mut usage)
+            .unwrap_err();
+        assert!(arg_err.contains("safety size limit"), "got: {arg_err}");
+    }
+
+    #[tokio::test]
+    async fn google_model_id_rejects_url_injection_characters() {
+        let http = build_http_client().unwrap();
+        for bad in ["", "gemini/../../evil", "gemini?foo=1", "gemini#frag", "gemini 2.5"] {
+            let cfg = cfg_for(
+                LlmProtocol::GoogleGenerativeAi,
+                "http://127.0.0.1:1".into(),
+                bad,
+            );
+            let err = stream_completion(&http, &cfg, &json!({}), |_| {})
+                .await
+                .unwrap_err();
+            assert!(err.contains("Invalid Google model ID"), "for {bad:?}: {err}");
+        }
+        assert!(validate_google_model_id("gemini-2.5-pro_exp.1").is_ok());
+    }
 }

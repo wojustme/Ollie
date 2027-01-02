@@ -5,22 +5,51 @@ use crate::ForwardedProxy;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{collections::BTreeMap, io};
 
-fn check_listeners(port: u16, sockets: &str) -> Result<bool> {
+const LOOPBACK_IPV4_HEX: &str = "0100007F";
+const LOOPBACK_IPV6_HEX: &str = "00000000000000000000000001000000";
+
+fn parse_euid_from_proc_status(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            // Format: Uid: <real> <effective> <saved> <fs>
+            return rest.split_ascii_whitespace().nth(1)?.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+fn check_listeners(
+    port: u16,
+    sockets: &str,
+    is_v6: bool,
+    expected_uid: Option<u32>,
+) -> Result<bool> {
+    let expected_loopback = if is_v6 {
+        LOOPBACK_IPV6_HEX
+    } else {
+        LOOPBACK_IPV4_HEX
+    };
     let mut found = false;
     for line in sockets.lines() {
-        let mut fields = line.split_ascii_whitespace();
-        let Some((addr, hex)) = fields.nth(1).and_then(|s| s.split_once(':')) else {
+        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+        let Some((addr, hex)) = fields.get(1).and_then(|s| s.split_once(':')) else {
             continue;
         };
-        if fields.nth(1) != Some("0A") || u16::from_str_radix(hex, 16).ok() != Some(port) {
+        if fields.get(3).copied() != Some("0A") || u16::from_str_radix(hex, 16).ok() != Some(port) {
             continue;
         }
-        // An sshd configured with GatewayPorts=yes can override -R's bind
-        // address. Never send the proxy URL to a non-loopback listener.
-        if addr.bytes().all(|b| b == b'0') {
+        // Reject ANY listening socket on this port whose bind address is not strictly loopback
+        // (covers GatewayPorts=yes wildcard 0.0.0.0 / :: AND explicit non-loopback interface binds).
+        if !addr.eq_ignore_ascii_case(expected_loopback) {
             return Err("SSH proxy must be bound to loopback. Check sshd GatewayPorts.".into());
         }
-        found |= addr == "0100007F";
+        if let Some(want_uid) = expected_uid {
+            let uid = fields.get(7).and_then(|u| u.parse::<u32>().ok());
+            if uid != Some(want_uid) {
+                return Err("SSH proxy listener is not owned by the current user.".into());
+            }
+        }
+        found = true;
     }
     Ok(found)
 }
@@ -32,14 +61,24 @@ pub fn validate(proxy: &ForwardedProxy) -> Result<()> {
     {
         return Err("Invalid SSH proxy settings".into());
     }
+    let expected_uid = if cfg!(target_os = "linux") {
+        let status = std::fs::read_to_string("/proc/self/status")
+            .map_err(|_| "Cannot verify current UID in /proc/self/status")?;
+        Some(
+            parse_euid_from_proc_status(&status)
+                .ok_or("Cannot parse effective UID from /proc/self/status")?,
+        )
+    } else {
+        None
+    };
     let tcp = std::fs::read_to_string("/proc/net/tcp")
         .map_err(|_| "Cannot verify the remote SSH proxy listener in /proc/net/tcp")?;
-    if !check_listeners(proxy.port, &tcp)? {
+    if !check_listeners(proxy.port, &tcp, false, expected_uid)? {
         return Err("Missing SSH reverse port on 127.0.0.1".into());
     }
     match std::fs::read_to_string("/proc/net/tcp6") {
         Ok(tcp6) => {
-            check_listeners(proxy.port, &tcp6)?;
+            check_listeners(proxy.port, &tcp6, true, expected_uid)?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
@@ -87,14 +126,44 @@ mod tests {
 
     #[test]
     fn verify_reverse_listener_and_reject_gateway_ports() {
-        assert!(check_listeners(8080, "0: 0100007F:1F90 00000000:0000 0A").unwrap());
-        assert!(!check_listeners(8080, "0: 0100007F:1F90 00000000:0000 01").unwrap());
-        assert!(!check_listeners(8081, "0: 0100007F:1F90 00000000:0000 0A").unwrap());
-        for wildcard in ["00000000", "00000000000000000000000000000000"] {
+        let row = |addr: &str, st: &str, uid: &str| {
+            format!("0: {addr}:1F90 00000000:0000 {st} 00000000:00000000 00:00000000 00000000 {uid} 0 12345")
+        };
+        assert!(check_listeners(8080, &row("0100007F", "0A", "1000"), false, Some(1000)).unwrap());
+        assert!(!check_listeners(8080, &row("0100007F", "01", "1000"), false, Some(1000)).unwrap());
+        assert!(!check_listeners(8081, &row("0100007F", "0A", "1000"), false, Some(1000)).unwrap());
+        // Reject wildcard AND explicit non-loopback IPv4 interface binds
+        for non_loopback in ["00000000", "0200000A", "0101A8C0"] {
             assert!(
-                check_listeners(8080, &format!("0: {wildcard}:1F90 00000000:0000 0A")).is_err()
+                check_listeners(8080, &row(non_loopback, "0A", "1000"), false, Some(1000)).is_err(),
+                "must reject non-loopback IPv4 bind {non_loopback}"
             );
         }
+        // Accept strict IPv6 loopback and reject wildcard / non-loopback IPv6 binds
+        assert!(check_listeners(
+            8080,
+            &row("00000000000000000000000001000000", "0A", "1000"),
+            true,
+            Some(1000)
+        )
+        .unwrap());
+        for bad_v6 in [
+            "00000000000000000000000000000000",
+            "000080FE000000000000000001000000",
+        ] {
+            assert!(
+                check_listeners(8080, &row(bad_v6, "0A", "1000"), true, Some(1000)).is_err(),
+                "must reject non-loopback IPv6 bind {bad_v6}"
+            );
+        }
+        // Reject listener owned by a different UID
+        assert!(check_listeners(8080, &row("0100007F", "0A", "0"), false, Some(1000)).is_err());
+        assert!(check_listeners(8080, "0: 0100007F:1F90 00000000:0000 0A", false, Some(1000)).is_err());
+        // Parse effective UID from /proc/self/status
+        assert_eq!(
+            parse_euid_from_proc_status("Name:\tollie-remote\nUid:\t1000\t1001\t1001\t1001\n"),
+            Some(1001)
+        );
     }
 
     #[test]

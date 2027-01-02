@@ -24,16 +24,24 @@ export function createEvents(ctx: Pick<StoreContext, "actions" | "applyThreadUpd
         const { turn } = event.failure;
         ctx.discardTurnDelta(turn.turnId);
         ctx.pauseMessageQueue(turn.threadId);
-        ctx.setState((prev) => ({
-          ...prev,
-          turnSaveFailures: { ...prev.turnSaveFailures, [turn.threadId]: event.failure },
-          turnsByThread: {
-            ...prev.turnsByThread,
-            [turn.threadId]: upsertById(prev.turnsByThread[turn.threadId] ?? [], turn, (t) => t.turnId, false),
-          },
-          threads: prev.threads.map((thread) => thread.threadId === turn.threadId
-            ? { ...thread, status: "error" } : thread),
-        }));
+        ctx.setState((prev) => {
+          let liveTrajectoryByTurn = prev.liveTrajectoryByTurn;
+          if (turn.turnId in liveTrajectoryByTurn) {
+            liveTrajectoryByTurn = { ...liveTrajectoryByTurn };
+            delete liveTrajectoryByTurn[turn.turnId];
+          }
+          return {
+            ...prev,
+            liveTrajectoryByTurn,
+            turnSaveFailures: { ...prev.turnSaveFailures, [turn.threadId]: event.failure },
+            turnsByThread: {
+              ...prev.turnsByThread,
+              [turn.threadId]: upsertById(prev.turnsByThread[turn.threadId] ?? [], turn, (t) => t.turnId, false),
+            },
+            threads: prev.threads.map((thread) => thread.threadId === turn.threadId
+              ? { ...thread, status: "error" } : thread),
+          };
+        });
         break;
       }
       case "ssh_status_changed":
@@ -130,7 +138,8 @@ export function createEvents(ctx: Pick<StoreContext, "actions" | "applyThreadUpd
           const { threadId, reviewOfSeq } = event.turn;
           const job = prev.preparingThreads[threadId];
           const reviewStarted = job?.kind === "review" && job.turnSeq === reviewOfSeq;
-          const existing = (prev.turnsByThread[threadId] ?? []).filter(
+          const prevTurns = prev.turnsByThread[threadId] ?? [];
+          const existing = prevTurns.filter(
             (t) => t.seq < event.turn.seq || t.turnId === event.turn.turnId
           );
           const updated = upsertById(existing, event.turn, (t) => t.turnId, false);
@@ -138,6 +147,15 @@ export function createEvents(ctx: Pick<StoreContext, "actions" | "applyThreadUpd
             prev.activeThreadId === threadId &&
             prev.diffTurnSeq !== null &&
             prev.diffTurnSeq >= event.turn.seq;
+          const nextLiveTrajectory = { ...prev.liveTrajectoryByTurn };
+          if (truncated) {
+            for (const t of prevTurns) {
+              if (t.seq >= event.turn.seq && t.turnId !== event.turn.turnId) {
+                delete nextLiveTrajectory[t.turnId];
+              }
+            }
+          }
+          nextLiveTrajectory[event.turn.turnId] = [];
           return {
             ...prev,
             preparingThreads: reviewStarted
@@ -153,10 +171,7 @@ export function createEvents(ctx: Pick<StoreContext, "actions" | "applyThreadUpd
                 ? updated.slice(-3 * PAGE_SIZE)
                 : updated,
             },
-            liveTrajectoryByTurn: {
-              ...prev.liveTrajectoryByTurn,
-              [event.turn.turnId]: [],
-            },
+            liveTrajectoryByTurn: nextLiveTrajectory,
             trajectoryVersionByThread: truncated
               ? {
                 ...prev.trajectoryVersionByThread,

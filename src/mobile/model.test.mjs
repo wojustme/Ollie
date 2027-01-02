@@ -22,15 +22,28 @@ import {
   isProjectInteractive,
   mergeFetchedTurns,
   mergeOlderTurnsPage,
+  mergeQueueState,
   mergeReceiptStage,
+  MOBILE_MAX_IMAGE_BYTES,
+  MOBILE_MAX_PATCH_LINES,
   mobileDraftKey,
   mobileQueueContextChanged,
   mobileQueueNeedsReview,
   mobileQueueSettings,
+  pruneThreadCacheLru,
   PULL_REFRESH_MAX_PX,
   PULL_REFRESH_THRESHOLD_PX,
   reorderQueueEntries,
   resolveEffectiveKeepWorkspaces,
+  resolveMobileModelChoices,
+  resolveMobilePrototypeFrameUrl,
+  resolveMobileSlashCommands,
+  rollbackQueueState,
+  shouldRetryPinEndpointOnError,
+  shouldShowPairingScreen,
+  slicePatchForDisplay,
+  touchLruThread,
+  validateMobileImageUpload,
 } from "./model.ts";
 
 function makeTurn(overrides = {}) {
@@ -1052,4 +1065,379 @@ test("appendSteeringNoteToTurns appends trimmed note to active turn and skips fi
 
   const afterDone = appendSteeringNoteToTurns(fromStream, "th-1", "t-done", "late note");
   assert.equal(afterDone, fromStream);
+
+  // RPC-first then WS turn_steered arrival order MUST NOT duplicate the same steering note
+  const afterRpcFirst = appendSteeringNoteToTurns(fromStream, "th-1", "t-run", "add unit tests", 2);
+  assert.deepEqual(afterRpcFirst["th-1"][1].steeringNotes, [
+    "skip e2e",
+    "steered from desktop",
+    "add unit tests",
+  ]);
+  const afterLateWs = applyStreamEventToTurns(afterRpcFirst, {
+    serverEpoch: "epoch-1",
+    cursor: 23,
+    authVersion: 1,
+    payload: {
+      type: "engine_event",
+      thread_id: "th-1",
+      event: {
+        type: "turn_steered",
+        threadId: "th-1",
+        turnId: "t-run",
+        note: "add unit tests",
+      },
+    },
+  });
+  assert.equal(afterLateWs, afterRpcFirst);
+});
+
+test("resolveMobilePrototypeFrameUrl resolves isolated ollie-prototype sandbox origins per platform", () => {
+  assert.equal(
+    resolveMobilePrototypeFrameUrl({
+      isTauri: true,
+      convertFileSrc: (path, proto) => `${proto}://localhost/${path}`,
+    }),
+    "ollie-prototype://localhost/frame"
+  );
+  assert.equal(
+    resolveMobilePrototypeFrameUrl({
+      isTauri: true,
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)",
+    }),
+    "ollie-prototype://localhost/frame"
+  );
+  assert.equal(
+    resolveMobilePrototypeFrameUrl({
+      isTauri: true,
+      userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 9)",
+    }),
+    "http://ollie-prototype.localhost/frame"
+  );
+  assert.equal(
+    resolveMobilePrototypeFrameUrl({
+      isTauri: false,
+      baseHref: "http://localhost:5173/mobile.html",
+    }),
+    "http://localhost:5173/prototype-frame.html"
+  );
+});
+
+test("shouldShowPairingScreen always surfaces revoked and pairing_pending/SAS even when old snapshot exists", () => {
+  const snap = makeSnapshot();
+  const baseConn = {
+    phase: "ready",
+    linkReady: true,
+    controlReady: true,
+    connectionGeneration: 1,
+    host: snap.host,
+    deviceId: "d1",
+    activeEndpoint: "192.168.1.2:51820",
+    serverEpoch: "epoch-1",
+    lastCursor: 10,
+    sasCode: null,
+    lastError: null,
+  };
+
+  assert.equal(shouldShowPairingScreen(baseConn, snap), false);
+  // Revoked overrides retained snapshot
+  assert.equal(
+    shouldShowPairingScreen({ ...baseConn, phase: "revoked", linkReady: false, controlReady: false }, snap),
+    true
+  );
+  // Deep-link re-pairing / SAS verification overrides retained snapshot
+  assert.equal(
+    shouldShowPairingScreen({ ...baseConn, phase: "pairing_pending", sasCode: "482910" }, snap),
+    true
+  );
+  assert.equal(
+    shouldShowPairingScreen({ ...baseConn, sasCode: "123456" }, snap),
+    true
+  );
+  // Resyncing without snapshot stays on sync/error screen rather than pairing screen
+  assert.equal(
+    shouldShowPairingScreen({ ...baseConn, phase: "resyncing", controlReady: false }, null),
+    false
+  );
+  // Unpaired / connecting / offline without snapshot shows pairing screen
+  assert.equal(shouldShowPairingScreen({ ...baseConn, phase: "unpaired" }, null), true);
+  assert.equal(shouldShowPairingScreen({ ...baseConn, phase: "connecting" }, null), true);
+  assert.equal(shouldShowPairingScreen({ ...baseConn, phase: "offline" }, null), true);
+});
+
+test("mergeQueueState, rollbackQueueState, and applyControlEvent reject stale queue revisions", () => {
+  const qRev5 = {
+    threadId: "th-1",
+    paused: false,
+    editingBy: null,
+    revision: 5,
+    entries: [{ requestId: "r1" }, { requestId: "r2" }],
+  };
+  const qRev4 = { ...qRev5, revision: 4, entries: [{ requestId: "r1" }] };
+  const qRev6 = { ...qRev5, revision: 6, entries: [{ requestId: "r2" }, { requestId: "r1" }] };
+
+  const initial = [qRev5];
+  assert.equal(mergeQueueState(initial, qRev4), initial);
+  assert.equal(mergeQueueState(initial, qRev4, { force: true })[0].revision, 4);
+  assert.equal(mergeQueueState(initial, qRev6)[0].revision, 6);
+
+  // applyControlEvent ignores stale queue_updated
+  const snap = makeSnapshot({ queues: [qRev5] });
+  const afterStale = applyControlEvent(snap, {
+    serverEpoch: "epoch-1",
+    cursor: 11,
+    authVersion: 1,
+    payload: { type: "queue_updated", queue: qRev4 },
+  });
+  assert.equal(afterStale.snapshot.queues[0].revision, 5);
+
+  // Rollback restores previousQueue when no newer revision arrived
+  const optimistic = [{ ...qRev5, entries: [{ requestId: "r2" }, { requestId: "r1" }] }];
+  const rolledOk = rollbackQueueState(optimistic, qRev5);
+  assert.equal(rolledOk.rolledBack, true);
+  assert.equal(rolledOk.conflicted, false);
+  assert.deepEqual(
+    rolledOk.queues[0].entries.map((e) => e.requestId),
+    ["r1", "r2"]
+  );
+
+  // Rollback MUST NOT overwrite a newer revision that arrived over WS
+  const afterNewer = [qRev6];
+  const rolledBlocked = rollbackQueueState(afterNewer, qRev5);
+  assert.equal(rolledBlocked.rolledBack, false);
+  assert.equal(rolledBlocked.conflicted, true);
+  assert.equal(rolledBlocked.queues, afterNewer);
+});
+
+test("validateMobileImageUpload enforces 10 MiB raw size cap before base64 encoding", () => {
+  assert.ok(validateMobileImageUpload({ size: 0, name: "empty.png" }));
+  assert.equal(validateMobileImageUpload({ size: 1024, name: "ok.png" }), null);
+  assert.equal(validateMobileImageUpload({ size: MOBILE_MAX_IMAGE_BYTES, name: "max.png" }), null);
+  const err = validateMobileImageUpload({ size: MOBILE_MAX_IMAGE_BYTES + 1, name: "big.png" });
+  assert.ok(err && err.includes("10 MB"));
+});
+
+test("pruneThreadCacheLru evicts oldest inactive threads while always preserving activeThreadId", () => {
+  const cache = {
+    t1: [1],
+    t2: [2],
+    t3: [3],
+    t4: [4],
+  };
+  let order = [];
+  for (const id of ["t1", "t2", "t3", "t4"]) {
+    order = touchLruThread(order, id);
+  }
+  // Keep active thread t1 + at most 2 inactive threads (t3, t4) -> evict t2
+  const pruned = pruneThreadCacheLru(cache, order, "t1", 2);
+  assert.deepEqual(pruned.evicted, ["t2"]);
+  assert.deepEqual(Object.keys(pruned.cache).sort(), ["t1", "t3", "t4"]);
+
+  // No eviction returns original cache reference
+  const noop = pruneThreadCacheLru(pruned.cache, pruned.lruOrder, "t1", 2);
+  assert.equal(noop.cache, pruned.cache);
+  assert.deepEqual(noop.evicted, []);
+});
+
+test("StreamingDeltaBuffer.clear drops pending deltas without permanently disposing the buffer", () => {
+  const scheduled = new Map();
+  let nextId = 1;
+  const flushes = [];
+  const buf = createStreamingDeltaBuffer({
+    onFlush: (deltas) => flushes.push(deltas),
+    scheduleFrame: (cb) => {
+      const id = nextId++;
+      scheduled.set(id, cb);
+      return id;
+    },
+    cancelFrame: (id) => scheduled.delete(id),
+    isHidden: () => false,
+  });
+
+  buf.enqueueDelta("th-a", "turn-a", "host A text");
+  assert.equal(buf.hasPending(), true);
+  assert.equal(scheduled.size, 1);
+
+  buf.clear();
+  assert.equal(buf.hasPending(), false);
+  assert.equal(scheduled.size, 0);
+
+  // Buffer remains usable for Host B after clear()
+  buf.enqueueDelta("th-b", "turn-b", "host B text");
+  assert.equal(buf.hasPending(), true);
+  buf.flush();
+  assert.equal(flushes.length, 1);
+  assert.equal(flushes[0][0].threadId, "th-b");
+  buf.dispose();
+});
+
+test("resolveMobileModelChoices uses Desktop llmConfig for built-in ollie on SSH projects too", () => {
+  const catalog = {
+    doctorItems: [],
+    sshAgents: {
+      "dev@gpu:22": [
+        {
+          agentId: "codex",
+          installed: true,
+          supportedEfforts: [],
+          supportedSpeeds: [],
+          models: [
+            {
+              id: "gpt-5",
+              displayName: "GPT-5",
+              isDefault: true,
+              supportedEfforts: [],
+              supportedSpeeds: [],
+            },
+          ],
+        },
+      ],
+    },
+    customAgents: [],
+    agentOverrides: {},
+    llmConfig: {
+      primary: JSON.stringify(["deepseek", "v1", "deepseek-chat"]),
+      providers: [
+        {
+          id: "deepseek",
+          name: "DeepSeek",
+          version: "v1",
+          connected: true,
+          protocol: "openai-completions",
+          models: [
+            {
+              id: "deepseek-chat",
+              name: "DeepSeek V3",
+              enabled: true,
+              context: 128000,
+              efforts: ["low", "high"],
+            },
+          ],
+        },
+      ],
+    },
+    discoveredModels: {},
+    modelsLiveByAgent: {},
+  };
+  const sshProject = {
+    projectId: "p-ssh",
+    ssh: { identity: "dev@gpu:22" },
+  };
+
+  const ollieChoices = resolveMobileModelChoices(
+    catalog,
+    sshProject,
+    "ollie",
+    JSON.stringify(["deepseek", "v1", "deepseek-chat"])
+  );
+  assert.equal(ollieChoices.builtin, true);
+  assert.equal(ollieChoices.available.length, 1);
+  assert.equal(ollieChoices.current?.displayName, "DeepSeek V3");
+  assert.deepEqual(ollieChoices.efforts, ["low", "high"]);
+
+  const codexChoices = resolveMobileModelChoices(catalog, sshProject, "codex", "gpt-5");
+  assert.equal(codexChoices.builtin, false);
+  assert.equal(codexChoices.available.length, 1);
+  assert.equal(codexChoices.available[0].id, "gpt-5");
+});
+
+test("resolveMobileSlashCommands guards mode, diff, and new commands by permissions and state", () => {
+  const thread = {
+    threadId: "th-1",
+    executionMode: "supervised",
+    activeAgentId: "codex",
+    archived: false,
+  };
+  const project = {
+    projectId: "p1",
+    ssh: null,
+    maxExecutionMode: "accept_edits",
+  };
+
+  // Running turn hides execution-mode slash commands
+  const whileRunning = resolveMobileSlashCommands({
+    filter: "",
+    thread,
+    project,
+    canWrite: true,
+    interactive: true,
+    canManageThread: true,
+    isRunning: true,
+    allowElevation: true,
+  }).map((c) => c.cmd);
+  assert.equal(whileRunning.includes("/plan"), false);
+  assert.equal(whileRunning.includes("/auto"), false);
+  assert.equal(whileRunning.includes("/diff"), true);
+  assert.equal(whileRunning.includes("/new"), true);
+
+  // Without canManageThread, mode commands and /new are filtered out
+  const readOnlyMgmt = resolveMobileSlashCommands({
+    filter: "",
+    thread,
+    project,
+    canWrite: true,
+    interactive: true,
+    canManageThread: false,
+    isRunning: false,
+    allowElevation: true,
+  }).map((c) => c.cmd);
+  assert.equal(readOnlyMgmt.includes("/plan"), false);
+  assert.equal(readOnlyMgmt.includes("/new"), false);
+  assert.equal(readOnlyMgmt.includes("/diff"), true);
+
+  // Project ceiling + allowElevation=false enforces lower-only modes
+  const lowerOnly = resolveMobileSlashCommands({
+    filter: "",
+    thread,
+    project,
+    canWrite: true,
+    interactive: true,
+    canManageThread: true,
+    isRunning: false,
+    allowElevation: false,
+  }).map((c) => c.cmd);
+  assert.equal(lowerOnly.includes("/plan"), true);
+  assert.equal(lowerOnly.includes("/supervised"), true);
+  assert.equal(lowerOnly.includes("/edits"), false);
+  assert.equal(lowerOnly.includes("/auto"), false);
+
+  // Direct chat (project === null) hides /diff, /git-diff, /git-branch
+  const direct = resolveMobileSlashCommands({
+    filter: "",
+    thread,
+    project: null,
+    canWrite: true,
+    interactive: true,
+    canManageThread: true,
+    isRunning: false,
+    allowElevation: true,
+  }).map((c) => c.cmd);
+  assert.equal(direct.includes("/diff"), false);
+  assert.equal(direct.includes("/git-diff"), false);
+  assert.equal(direct.includes("/git-branch"), false);
+  assert.equal(direct.includes("/new"), true);
+});
+
+test("shouldRetryPinEndpointOnError stops on auth/PIN errors and retries network errors", () => {
+  assert.equal(shouldRetryPinEndpointOnError(new Error("[host_offline] connection timed out")), true);
+  assert.equal(shouldRetryPinEndpointOnError(new Error("connect ECONNREFUSED")), true);
+  assert.equal(shouldRetryPinEndpointOnError(new Error("[unauthorized] invalid PIN")), false);
+  assert.equal(shouldRetryPinEndpointOnError(new Error("[identity_changed] pubkey mismatch")), false);
+  assert.equal(shouldRetryPinEndpointOnError(new Error("[rate_limited] too many attempts")), false);
+});
+
+test("slicePatchForDisplay truncates patches exceeding 1200 lines with explicit flag", () => {
+  const short = Array.from({ length: 10 }, (_, i) => `+line ${i}`).join("\n");
+  const rShort = slicePatchForDisplay(short);
+  assert.equal(rShort.truncated, false);
+  assert.equal(rShort.lines.length, 10);
+
+  const exact = Array.from({ length: MOBILE_MAX_PATCH_LINES }, (_, i) => `+line ${i}`).join("\n");
+  const rExact = slicePatchForDisplay(exact);
+  assert.equal(rExact.truncated, false);
+  assert.equal(rExact.lines.length, MOBILE_MAX_PATCH_LINES);
+
+  const over = Array.from({ length: MOBILE_MAX_PATCH_LINES + 50 }, (_, i) => `+line ${i}`).join("\n");
+  const rOver = slicePatchForDisplay(over);
+  assert.equal(rOver.truncated, true);
+  assert.equal(rOver.lines.length, MOBILE_MAX_PATCH_LINES);
 });

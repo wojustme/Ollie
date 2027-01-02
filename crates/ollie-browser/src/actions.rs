@@ -537,6 +537,16 @@ pub async fn evaluate_js(
     session_id: &str,
     expression: &str,
 ) -> BrowserResult<Value> {
+    evaluate_js_with_timeout(client, session_id, expression, Duration::from_secs(30)).await
+}
+
+/// Evaluate a JavaScript expression in the active session with an explicit timeout.
+pub async fn evaluate_js_with_timeout(
+    client: &CdpClient,
+    session_id: &str,
+    expression: &str,
+    timeout: Duration,
+) -> BrowserResult<Value> {
     if expression.trim().is_empty() {
         return Err(BrowserError::InvalidArgument(
             "JavaScript expression must not be empty".into(),
@@ -544,7 +554,7 @@ pub async fn evaluate_js(
     }
 
     let res = client
-        .send(
+        .send_with_timeout(
             "Runtime.evaluate",
             json!({
                 "expression": expression,
@@ -553,9 +563,26 @@ pub async fn evaluate_js(
                 "userGesture": true,
             }),
             Some(session_id),
+            timeout,
         )
         .await?;
 
+    extract_eval_result(&res)
+}
+
+/// Evaluate an internal DOM/element-lookup script in Ollie's dedicated CDP Isolated World.
+pub(crate) async fn evaluate_isolated_js(
+    client: &CdpClient,
+    session_id: &str,
+    expression: &str,
+) -> BrowserResult<Value> {
+    let res = client
+        .evaluate_in_isolated_world(session_id, expression, false, true)
+        .await?;
+    extract_eval_result(&res)
+}
+
+fn extract_eval_result(res: &Value) -> BrowserResult<Value> {
     if let Some(exc) = res.get("exceptionDetails") {
         let msg = exc
             .get("exception")
@@ -586,6 +613,27 @@ pub async fn evaluate_js(
     Ok(Value::Null)
 }
 
+/// Returns `true` when `err` indicates a fatal CDP disconnect or detached/missing target session
+/// that polling loops (`wait_for`, `wait_for_document_ready`) must propagate immediately rather
+/// than swallowing until their deadline expires.
+pub(crate) fn is_fatal_cdp_error(err: &BrowserError) -> bool {
+    match err {
+        BrowserError::WebSocket(_) => true,
+        BrowserError::Cdp { message, .. } => is_detached_session_message(message),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_detached_session_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("session with given id not found")
+        || lower.contains("unknown cdp sessionid")
+        || lower.contains("is no longer attached")
+        || lower.contains("no target with given id")
+        || lower.contains("target closed")
+        || lower.contains("detached while")
+}
+
 /// Wait for `document.readyState` to reach interactive/complete after navigation.
 pub async fn wait_for_document_ready(
     client: &CdpClient,
@@ -596,27 +644,33 @@ pub async fn wait_for_document_ready(
     let mut saw_interactive_at: Option<Instant> = None;
 
     loop {
-        let state = evaluate_js(client, session_id, "document.readyState")
-            .await
-            .ok()
-            .and_then(|v| v.as_str().map(ToString::to_string));
-
-        match state.as_deref() {
-            Some("complete") => return Ok(()),
-            Some("interactive") => {
-                let first = *saw_interactive_at.get_or_insert_with(Instant::now);
-                // Give subresources a brief grace period, then proceed so slow third-party scripts never stall navigation.
-                if first.elapsed() >= Duration::from_millis(1500) {
-                    return Ok(());
-                }
-            }
-            _ => {}
-        }
-
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let remaining = deadline.saturating_duration_since(now);
+        match evaluate_js_with_timeout(client, session_id, "document.readyState", remaining).await {
+            Ok(val) => match val.as_str() {
+                Some("complete") => return Ok(()),
+                Some("interactive") => {
+                    let first = *saw_interactive_at.get_or_insert_with(Instant::now);
+                    // Give subresources a brief grace period, then proceed so slow third-party scripts never stall navigation.
+                    if first.elapsed() >= Duration::from_millis(1500) {
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            },
+            Err(err) if is_fatal_cdp_error(&err) => return Err(err),
+            Err(_) => {}
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        let sleep_dur = Duration::from_millis(100).min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(sleep_dur).await;
     }
 }
 
@@ -651,25 +705,32 @@ pub async fn capture_screenshot(
         })?
         .to_string();
 
-    let png_bytes = BASE64_STANDARD
-        .decode(&png_base64)
-        .map_err(|err| BrowserError::Cdp {
-            code: -1,
-            message: format!("Failed decoding screenshot base64: {err}"),
-        })?;
+    let b64_for_io = png_base64.clone();
+    let dir_for_io = screenshots_dir.to_path_buf();
+    let (path, width, height) = tokio::task::spawn_blocking(move || -> BrowserResult<_> {
+        let png_bytes = BASE64_STANDARD
+            .decode(&b64_for_io)
+            .map_err(|err| BrowserError::Cdp {
+                code: -1,
+                message: format!("Failed decoding screenshot base64: {err}"),
+            })?;
 
-    let (width, height) = parse_png_dimensions(&png_bytes)?;
+        let (width, height) = parse_png_dimensions(&png_bytes)?;
 
-    fs::create_dir_all(screenshots_dir)?;
-    let short_id = &Uuid::new_v4().simple().to_string()[..8];
-    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
-    let path = screenshots_dir.join(format!("shot-{stamp}-{short_id}.png"));
-    fs::write(&path, &png_bytes)?;
-    let _ = prune_browser_screenshots(
-        screenshots_dir,
-        DEFAULT_SCREENSHOT_MAX_COUNT,
-        DEFAULT_SCREENSHOT_MAX_AGE,
-    );
+        fs::create_dir_all(&dir_for_io)?;
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+        let path = dir_for_io.join(format!("shot-{stamp}-{short_id}.png"));
+        fs::write(&path, &png_bytes)?;
+        let _ = prune_browser_screenshots(
+            &dir_for_io,
+            DEFAULT_SCREENSHOT_MAX_COUNT,
+            DEFAULT_SCREENSHOT_MAX_AGE,
+        );
+        Ok((path, width, height))
+    })
+    .await
+    .map_err(|err| BrowserError::Io(std::io::Error::other(format!("Screenshot I/O task failed: {err}"))))??;
 
     Ok(ScreenshotResult {
         path,
@@ -735,14 +796,20 @@ pub fn prune_browser_screenshots(
 }
 
 /// Dispatch a keyboard key or modifier chord via CDP `Input.dispatchKeyEvent`.
+///
+/// Guarantees that any modifier keys pressed before an intermediate error still receive
+/// matching `keyUp` events in reverse order so modifier state is never left stuck.
 pub async fn press_key(client: &CdpClient, session_id: &str, key: &str) -> BrowserResult<()> {
     let parsed = parse_key_spec(key)?;
 
-    // Press modifier keys first.
+    let mut pressed_mods: Vec<ModifierKey> = Vec::with_capacity(parsed.modifier_keys.len());
     let mut active_mods = 0i64;
-    for m in &parsed.modifier_keys {
+    let mut first_err: Option<BrowserError> = None;
+
+    // Press modifier keys first.
+    for &m in &parsed.modifier_keys {
         active_mods |= m.bit;
-        client
+        match client
             .send(
                 "Input.dispatchKeyEvent",
                 json!({
@@ -755,56 +822,69 @@ pub async fn press_key(client: &CdpClient, session_id: &str, key: &str) -> Brows
                 }),
                 Some(session_id),
             )
-            .await?;
-    }
-
-    // Main key down.
-    let down_type = if parsed.text.is_some() {
-        "keyDown"
-    } else {
-        "rawKeyDown"
-    };
-    let mut down_params = json!({
-        "type": down_type,
-        "modifiers": parsed.modifiers,
-        "key": parsed.key,
-        "code": parsed.code,
-        "windowsVirtualKeyCode": parsed.windows_virtual_key_code,
-        "nativeVirtualKeyCode": parsed.windows_virtual_key_code,
-    });
-    if let Some(obj) = down_params.as_object_mut() {
-        if let Some(ref txt) = parsed.text {
-            obj.insert("text".to_string(), Value::String(txt.clone()));
-            obj.insert("unmodifiedText".to_string(), Value::String(txt.clone()));
-        }
-        if !parsed.commands.is_empty() {
-            obj.insert("commands".to_string(), json!(parsed.commands));
+            .await
+        {
+            Ok(_) => pressed_mods.push(m),
+            Err(err) => {
+                active_mods &= !m.bit;
+                first_err = Some(err);
+                break;
+            }
         }
     }
-    client
-        .send("Input.dispatchKeyEvent", down_params, Some(session_id))
-        .await?;
 
-    // Main key up.
-    client
-        .send(
-            "Input.dispatchKeyEvent",
-            json!({
-                "type": "keyUp",
-                "modifiers": parsed.modifiers,
-                "key": parsed.key,
-                "code": parsed.code,
-                "windowsVirtualKeyCode": parsed.windows_virtual_key_code,
-                "nativeVirtualKeyCode": parsed.windows_virtual_key_code,
-            }),
-            Some(session_id),
-        )
-        .await?;
+    if first_err.is_none() {
+        // Main key down.
+        let down_type = if parsed.text.is_some() {
+            "keyDown"
+        } else {
+            "rawKeyDown"
+        };
+        let mut down_params = json!({
+            "type": down_type,
+            "modifiers": parsed.modifiers,
+            "key": parsed.key,
+            "code": parsed.code,
+            "windowsVirtualKeyCode": parsed.windows_virtual_key_code,
+            "nativeVirtualKeyCode": parsed.windows_virtual_key_code,
+        });
+        if let Some(obj) = down_params.as_object_mut() {
+            if let Some(ref txt) = parsed.text {
+                obj.insert("text".to_string(), Value::String(txt.clone()));
+                obj.insert("unmodifiedText".to_string(), Value::String(txt.clone()));
+            }
+            if !parsed.commands.is_empty() {
+                obj.insert("commands".to_string(), json!(parsed.commands));
+            }
+        }
+        if let Err(err) = client
+            .send("Input.dispatchKeyEvent", down_params, Some(session_id))
+            .await
+        {
+            first_err = Some(err);
+        } else if let Err(err) = client
+            .send(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyUp",
+                    "modifiers": parsed.modifiers,
+                    "key": parsed.key,
+                    "code": parsed.code,
+                    "windowsVirtualKeyCode": parsed.windows_virtual_key_code,
+                    "nativeVirtualKeyCode": parsed.windows_virtual_key_code,
+                }),
+                Some(session_id),
+            )
+            .await
+        {
+            first_err = Some(err);
+        }
+    }
 
-    // Release modifier keys in reverse order.
-    for m in parsed.modifier_keys.iter().rev() {
+    // Always release already-pressed modifier keys in reverse order.
+    for m in pressed_mods.iter().rev() {
         active_mods &= !m.bit;
-        client
+        if let Err(err) = client
             .send(
                 "Input.dispatchKeyEvent",
                 json!({
@@ -817,10 +897,18 @@ pub async fn press_key(client: &CdpClient, session_id: &str, key: &str) -> Brows
                 }),
                 Some(session_id),
             )
-            .await?;
+            .await
+        {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
     }
 
-    Ok(())
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// Scroll target element into view, compute its viewport center, and dispatch CDP mouse events.
@@ -949,7 +1037,7 @@ pub async fn fill_element(
 }})()"#
     );
 
-    let clear_res = evaluate_js(client, session_id, &clear_js).await?;
+    let clear_res = evaluate_isolated_js(client, session_id, &clear_js).await?;
     if !clear_res.get("ok").and_then(Value::as_bool).unwrap_or(false) {
         let msg = clear_res
             .get("error")
@@ -1019,7 +1107,7 @@ pub async fn select_option(
 }})()"#
     );
 
-    let res = evaluate_js(client, session_id, &js).await?;
+    let res = evaluate_isolated_js(client, session_id, &js).await?;
     if !res.get("ok").and_then(Value::as_bool).unwrap_or(false) {
         let msg = res
             .get("error")
@@ -1117,7 +1205,7 @@ pub async fn scroll_page(
 }})()"#
     );
 
-    let res = evaluate_js(client, session_id, &js).await?;
+    let res = evaluate_isolated_js(client, session_id, &js).await?;
     if !res.get("ok").and_then(Value::as_bool).unwrap_or(false) {
         let msg = res
             .get("error")
@@ -1202,10 +1290,18 @@ pub async fn wait_for(
     );
 
     loop {
-        if let Ok(Value::Bool(true)) = evaluate_js(client, session_id, &check_js).await {
-            return Ok(());
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if !remaining.is_zero() {
+            match evaluate_js_with_timeout(client, session_id, &check_js, remaining).await {
+                Ok(Value::Bool(true)) => return Ok(()),
+                Ok(_) => {}
+                Err(err) if is_fatal_cdp_error(&err) => return Err(err),
+                Err(_) => {}
+            }
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             let mut desc = Vec::new();
             if let Some(s) = clean_selector {
                 desc.push(format!("selector '{s}'"));
@@ -1218,7 +1314,8 @@ pub async fn wait_for(
                 timeout_ms: effective_timeout_ms,
             });
         }
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        let sleep_dur = Duration::from_millis(120).min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(sleep_dur).await;
     }
 }
 
@@ -1239,7 +1336,7 @@ async fn resolve_element_center(
 }})()"#
     );
 
-    let scroll_res = evaluate_js(client, session_id, &scroll_js).await?;
+    let scroll_res = evaluate_isolated_js(client, session_id, &scroll_js).await?;
     if !scroll_res.get("ok").and_then(Value::as_bool).unwrap_or(false) {
         return Err(BrowserError::ElementNotFound(describe_target(target)));
     }
@@ -1263,7 +1360,7 @@ async fn resolve_element_center(
 }})()"#
     );
 
-    let rect_res = evaluate_js(client, session_id, &rect_js).await?;
+    let rect_res = evaluate_isolated_js(client, session_id, &rect_js).await?;
     if !rect_res.get("ok").and_then(Value::as_bool).unwrap_or(false) {
         let msg = rect_res
             .get("error")
@@ -1460,5 +1557,99 @@ mod tests {
             .count();
         assert_eq!(remaining_shots, 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn press_key_releases_pressed_modifiers_on_intermediate_error() {
+        use tokio::sync::mpsc;
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(16);
+        let (in_tx, in_rx) = mpsc::channel::<String>(16);
+        let client = CdpClient::from_channels("extension://key-test".into(), out_tx, in_rx);
+
+        let peer = tokio::spawn(async move {
+            let mut dispatched = Vec::new();
+            while let Some(raw) = out_rx.recv().await {
+                let req: Value = serde_json::from_str(&raw).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let kind = req["params"]["type"].as_str().unwrap().to_string();
+                let key = req["params"]["key"].as_str().unwrap().to_string();
+                dispatched.push((kind.clone(), key.clone()));
+                // Fail main keyDown ("z") after Control and Shift are already pressed
+                let reply = if key == "z" && (kind == "rawKeyDown" || kind == "keyDown") {
+                    json!({ "id": id, "error": { "code": -32000, "message": "injected dispatch failure" } })
+                } else {
+                    json!({ "id": id, "result": {} })
+                };
+                in_tx.send(reply.to_string()).await.unwrap();
+            }
+            dispatched
+        });
+
+        let err = press_key(&client, "s1", "Control+Shift+z")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BrowserError::Cdp { .. }));
+        client.disconnect();
+
+        let dispatched = peer.await.unwrap();
+        assert_eq!(
+            dispatched,
+            vec![
+                ("rawKeyDown".into(), "Control".into()),
+                ("rawKeyDown".into(), "Shift".into()),
+                ("rawKeyDown".into(), "z".into()),
+                ("keyUp".into(), "Shift".into()),
+                ("keyUp".into(), "Control".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_and_document_ready_propagate_fatal_disconnect_immediately() {
+        use tokio::sync::mpsc;
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(8);
+        let (in_tx, in_rx) = mpsc::channel::<String>(8);
+        let client = CdpClient::from_channels("extension://wait-test".into(), out_tx, in_rx);
+
+        let peer = tokio::spawn(async move {
+            let req: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+            in_tx
+                .send(
+                    json!({
+                        "id": req["id"],
+                        "error": { "code": -32000, "message": "Session with given id not found" }
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap();
+            let req2: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+            in_tx
+                .send(
+                    json!({
+                        "id": req2["id"],
+                        "error": { "code": -32000, "message": "Unknown CDP sessionId: dead" }
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let start = Instant::now();
+        let err1 = wait_for(&client, "dead", Some("Ready"), None, Some(10_000))
+            .await
+            .unwrap_err();
+        assert!(matches!(err1, BrowserError::Cdp { .. }));
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let start2 = Instant::now();
+        let err2 = wait_for_document_ready(&client, "dead", Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, BrowserError::Cdp { .. }));
+        assert!(start2.elapsed() < Duration::from_secs(2));
+
+        peer.await.unwrap();
     }
 }

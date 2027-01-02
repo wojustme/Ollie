@@ -55,8 +55,10 @@ fn batch_step_label(action: &BatchStep) -> &'static str {
 
 fn steps(name: &str, args: &Value) -> std::result::Result<Vec<BatchStep>, ToolCallOutput> {
     if name == TOOL_COMPUTER_BATCH {
-        let list = args["actions"]
-            .as_array()
+        let list = args
+            .get("actions")
+            .or_else(|| args.get("steps"))
+            .and_then(Value::as_array)
             .filter(|a| (1..=MAX_BATCH_STEPS).contains(&a.len()))
             .ok_or_else(|| ToolCallOutput::error("Invalid batch length."))?;
         return list

@@ -1,103 +1,23 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Check, Loader2, RefreshCw } from "lucide-react";
 import type {
-  AgentDoctorItem,
-  AgentModelDescriptor,
-  AgentOverrideConfig,
   CustomAgentConfig,
   ProjectRecord,
   ThreadRecord,
 } from "../ipc/types.ts";
-import type { LlmConfig, LlmModel, LlmProvider } from "../ipc/generated.ts";
+import { getAgentMeta, resolveModelTiers } from "../utils/agents.ts";
 import {
-  getAgentMeta,
-  getEffortsForModel,
-  getModelsForAgent,
-  getSelectableAgents,
-  getSpeedsForModel,
-  resolveModelTiers,
-  type SelectableAgentItem,
-} from "../utils/agents.ts";
+  resolveMobileModelChoices,
+  resolveMobileSelectableAgents,
+  type MobileCatalogContext,
+} from "./model.ts";
 import { BottomSheet } from "./BottomSheet.tsx";
 
-function isBuiltinAgent(agentId: string | undefined, customAgents: CustomAgentConfig[]): boolean {
-  return agentId === "ollie" && !customAgents.some((agent) => agent.agentId === "ollie");
-}
-
-function parseBuiltinKey(key?: string | null): [string, string, string] | null {
-  if (!key) return null;
-  try {
-    const parts: unknown = JSON.parse(key);
-    return Array.isArray(parts) && parts.length === 3 && parts.every((p) => typeof p === "string")
-      ? (parts as [string, string, string])
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function isProviderConnected(config: LlmConfig, provider: LlmProvider): boolean {
-  if ((provider.id !== "deepseek" && provider.id !== "chatgpt") || !provider.connected || !provider.version) {
-    return false;
-  }
-  if (provider.id !== "chatgpt") return true;
-  const status = config.chatgpt;
-  return Boolean(
-    status?.accounts.some((a) => a.id === status.activeId && a.signedIn && a.sharing)
-  );
-}
-
-function builtinModelDisplayName(provider: LlmProvider, model: LlmModel): string {
-  const label =
-    provider.id === "deepseek" && model.name.startsWith("DeepSeek ") ? "" : provider.name;
-  return [label, model.name || model.id].filter(Boolean).join(" · ");
-}
-
-function builtinAvailableEfforts(provider: LlmProvider, model: LlmModel): string[] {
-  const protocol = provider.protocol ?? "openai-completions";
-  const allowed =
-    provider.id === "deepseek"
-      ? protocol === "openai-completions" || protocol === "anthropic-messages"
-        ? ["none", "low", "high", "max"]
-        : []
-      : provider.id === "chatgpt" && protocol === "openai-responses"
-        ? ["low", "medium", "high"]
-        : [];
-  return allowed.filter((v) => model.efforts?.includes(v));
-}
-
-function builtinModels(config: LlmConfig): AgentModelDescriptor[] {
-  return config.providers.flatMap((provider) =>
-    !isProviderConnected(config, provider)
-      ? []
-      : provider.models
-          .filter((model) => model.enabled)
-          .map((model) => {
-            const id = JSON.stringify([provider.id, provider.version, model.id]);
-            return {
-              id,
-              displayName: builtinModelDisplayName(provider, model),
-              contextWindow: model.context,
-              isDefault: id === config.primary,
-              supportedEfforts: builtinAvailableEfforts(provider, model),
-              supportedSpeeds: [],
-            };
-          })
-  );
-}
-
-function builtinModelName(config: LlmConfig, key?: string | null): string {
-  const parts = parseBuiltinKey(key);
-  if (!parts) return "";
-  const [providerId, version, modelId] = parts;
-  const provider = config.providers.find(
-    (p) => p.id === providerId && p.version === version && isProviderConnected(config, p)
-  );
-  const model = provider?.models.find((m) => m.enabled && m.id === modelId);
-  if (provider && model) return builtinModelDisplayName(provider, model);
-  const fallbackProvider = config.providers.find((p) => p.id === providerId);
-  return `${fallbackProvider ? fallbackProvider.name : "Ollie"} · ${modelId}`;
-}
+export {
+  resolveMobileModelChoices,
+  resolveMobileSelectableAgents,
+  type MobileCatalogContext,
+};
 
 export interface MobileAgentGlyphProps {
   agentId: string;
@@ -184,90 +104,6 @@ export function formatMobileSpeed(id: string): string {
   return SPEED_LABELS[id.toLowerCase()] ?? id;
 }
 
-export interface MobileCatalogContext {
-  doctorItems: AgentDoctorItem[];
-  sshAgents: Record<string, AgentDoctorItem[]>;
-  customAgents: CustomAgentConfig[];
-  agentOverrides: Record<string, AgentOverrideConfig>;
-  llmConfig?: LlmConfig;
-  discoveredModels: Record<string, AgentModelDescriptor[]>;
-  modelsLiveByAgent: Record<string, boolean>;
-}
-
-export function resolveMobileSelectableAgents(
-  catalog: MobileCatalogContext,
-  project: ProjectRecord | null | undefined,
-  sshConnected: boolean,
-  currentAgentId: string
-): SelectableAgentItem[] {
-  const ssh = project?.ssh ?? null;
-  const doctorItems = ssh ? catalog.sshAgents[ssh.identity] ?? [] : catalog.doctorItems;
-  const agentOverrides = ssh
-    ? catalog.agentOverrides.ollie
-      ? { ollie: catalog.agentOverrides.ollie }
-      : undefined
-    : catalog.agentOverrides;
-  const customAgents = ssh ? [] : catalog.customAgents;
-  const includeBuiltin = !ssh || sshConnected || currentAgentId === "ollie";
-  return getSelectableAgents({
-    doctorItems,
-    settings: { agentOverrides },
-    customAgents,
-    currentAgentId,
-    includeBuiltin,
-  });
-}
-
-export function resolveMobileModelChoices(
-  catalog: MobileCatalogContext,
-  project: ProjectRecord | null | undefined,
-  agentId: string,
-  modelId: string
-) {
-  const ssh = project?.ssh ?? null;
-  const remoteAgents = ssh ? catalog.sshAgents[ssh.identity] ?? [] : undefined;
-  const builtinCfg =
-    !remoteAgents && isBuiltinAgent(agentId, catalog.customAgents)
-      ? catalog.llmConfig
-      : undefined;
-  const doctor = remoteAgents ?? catalog.doctorItems;
-  const discovered = remoteAgents ? {} : catalog.discoveredModels;
-  const overrides = remoteAgents ? undefined : catalog.agentOverrides;
-  const live = !remoteAgents && Boolean(catalog.modelsLiveByAgent[agentId]);
-
-  const available = builtinCfg
-    ? builtinModels(builtinCfg)
-    : getModelsForAgent(agentId, doctor, discovered, overrides);
-
-  const tiersForModel = (id: string) =>
-    builtinCfg
-      ? {
-          efforts: available.find((m) => m.id === id)?.supportedEfforts ?? [],
-          defaultEffort: null as string | null,
-          speeds: [] as string[],
-        }
-      : {
-          ...getEffortsForModel(agentId, id, doctor, discovered, overrides),
-          speeds: getSpeedsForModel(agentId, id, doctor, discovered, overrides),
-        };
-
-  const current = available.find((m) =>
-    modelId ? m.id === modelId : !builtinCfg && live && m.isDefault
-  );
-  const missingName = builtinCfg ? builtinModelName(builtinCfg, modelId) : undefined;
-  const tiers = tiersForModel(modelId);
-  return {
-    builtin: Boolean(builtinCfg),
-    available,
-    current,
-    missingName,
-    live: Boolean(builtinCfg) || live,
-    unlisted: !current && (Boolean(builtinCfg) || (Boolean(modelId) && live && available.length > 0)),
-    ...tiers,
-    tiersForModel,
-  };
-}
-
 export interface MobileConfigSheetProps {
   open: boolean;
   onClose: () => void;
@@ -334,6 +170,8 @@ export const MobileConfigSheet: React.FC<MobileConfigSheetProps> = ({
     setSaving(true);
     try {
       await onUpdateConfig(patch);
+    } catch {
+      // Parent notifies errors; avoid unhandled rejection.
     } finally {
       setSaving(false);
     }

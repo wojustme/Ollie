@@ -698,3 +698,30 @@ async fn cua_splits_coordinate_type_into_click_then_type_and_classifies_hidden_w
     assert_eq!(app_matched["windows"][0]["windowId"], 902);
     assert!(app_matched["titleMatchOnly"].is_null());
 }
+
+#[tokio::test]
+async fn cua_batch_accepts_steps_alias_and_lark_prefers_app_name() {
+    // 1. Cua batch accepts "steps" alias alongside "actions"
+    let f = Fixture::new();
+    let _ = f.observe().await;
+    let out = f
+        .call(
+            "batch",
+            json!({
+                "delay_ms": 0,
+                "steps": [
+                    {"action": "key", "key": "Escape"}
+                ]
+            }),
+        )
+        .await;
+    assert!(!out.is_error, "{out:?}");
+    let res = parse_text_json(&out);
+    assert_eq!(res["completedSteps"], 1);
+
+    // 2. Native launch candidates for "Lark" do not force com.electron.lark first
+    let candidates = apps::native_launch_candidates("Lark");
+    assert_eq!(candidates[0], "Lark");
+    assert!(candidates.iter().any(|c| c == "com.bytedance.lark"));
+    assert!(candidates.iter().any(|c| c == "com.electron.lark"));
+}

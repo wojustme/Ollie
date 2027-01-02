@@ -106,8 +106,8 @@ pub async fn spawn_mdns_responder(
         let mut buf = [0u8; 2048];
         loop {
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
@@ -139,4 +139,30 @@ pub async fn spawn_mdns_responder(
         }
     });
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn watch_shutdown_loop_exits_cleanly_when_sender_is_dropped() {
+        let (tx, mut rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    res = rx.changed() => {
+                        if res.is_err() || *rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        drop(tx);
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("dropping shutdown_tx must exit loop without spinning")
+            .unwrap();
+    }
 }

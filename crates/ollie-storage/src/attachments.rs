@@ -63,11 +63,7 @@ impl OllieStore {
     ) -> OllieResult<AttachmentRef> {
         let sha256 = sha256_hex(data);
         let root = std::path::absolute(blobs_dir)?;
-        fs::create_dir_all(&root)?;
-        checked_dir(&root)?;
         let bucket = root.join(&sha256[..2]);
-        fs::create_dir_all(&bucket)?;
-        checked_dir(&bucket)?;
         let mut dest = bucket.join(&sha256);
         if let Some(ext) = extension(name) {
             dest.set_extension(ext);
@@ -79,6 +75,14 @@ impl OllieStore {
             path: dest.to_str().ok_or_else(invalid)?.into(),
             size_bytes: data.len() as u64,
         };
+
+        // Hold `blob_lock` across blob publication and the DB receipt insert (always before
+        // acquiring `conn`) so concurrent GC can never unlink a blob we are staging or reusing.
+        let _blob_guard = self.blob_lock.lock();
+        fs::create_dir_all(&root)?;
+        checked_dir(&root)?;
+        fs::create_dir_all(&bucket)?;
+        checked_dir(&bucket)?;
 
         // Publish atomically from a private file in the same bucket. Concurrent
         // staging of identical content must neither overwrite nor follow a link.
@@ -142,8 +146,17 @@ impl OllieStore {
         blobs_dir: &Path,
         min_age: std::time::Duration,
     ) -> OllieResult<usize> {
+        self.gc_orphaned_attachments_inner(blobs_dir, min_age, || {})
+    }
+
+    fn gc_orphaned_attachments_inner(
+        &self,
+        blobs_dir: &Path,
+        min_age: std::time::Duration,
+        before_unlink: impl FnOnce(),
+    ) -> OllieResult<usize> {
         let min_age_days = min_age.as_secs_f64() / 86_400.0;
-        let (removed_count, candidate_paths, still_referenced_paths) = {
+        let (removed_count, unreferenced_candidates) = {
             let mut conn = self.conn.lock();
             let tx = conn.transaction().map_err(storage_err)?;
 
@@ -197,16 +210,20 @@ impl OllieStore {
                 }
             }
 
-            let candidates: Vec<(String, String)> = {
+            let candidates: Vec<(String, String, String)> = {
                 let mut stmt = tx
                     .prepare(
-                        "SELECT attachment_id, path FROM attachments
+                        "SELECT attachment_id, sha256, path FROM attachments
                          WHERE ?1 <= 0.0 OR julianday(created_at) <= julianday('now') - ?1",
                     )
                     .map_err(storage_err)?;
                 let rows = stmt
                     .query_map([min_age_days], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
                     })
                     .map_err(storage_err)?
                     .collect::<Result<Vec<_>, _>>()
@@ -215,8 +232,8 @@ impl OllieStore {
             };
 
             let mut removed_count = 0usize;
-            let mut candidate_paths: HashSet<PathBuf> = HashSet::new();
-            for (attachment_id, path) in candidates {
+            let mut candidate_blobs: HashSet<(String, String)> = HashSet::new();
+            for (attachment_id, sha256, path) in candidates {
                 if referenced_ids.contains(&attachment_id) {
                     continue;
                 }
@@ -226,14 +243,14 @@ impl OllieStore {
                 )
                 .map_err(storage_err)?;
                 removed_count += 1;
-                candidate_paths.insert(PathBuf::from(path));
+                candidate_blobs.insert((sha256, path));
             }
 
             if removed_count == 0 {
                 return Ok(0);
             }
 
-            let still_referenced_paths: HashSet<PathBuf> = {
+            let still_referenced_paths: HashSet<String> = {
                 let mut stmt = tx
                     .prepare("SELECT DISTINCT path FROM attachments")
                     .map_err(storage_err)?;
@@ -243,36 +260,60 @@ impl OllieStore {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(storage_err)?
                     .into_iter()
-                    .map(PathBuf::from)
                     .collect();
                 rows
             };
 
             tx.commit().map_err(storage_err)?;
-            (removed_count, candidate_paths, still_referenced_paths)
+            let unreferenced: Vec<(String, String)> = candidate_blobs
+                .into_iter()
+                .filter(|(_, path)| !still_referenced_paths.contains(path))
+                .collect();
+            (removed_count, unreferenced)
         };
 
-        // Remove unreferenced blob files outside the DB lock, strictly inside `blobs_dir`.
-        if let Ok(root) = std::path::absolute(blobs_dir) {
-            for path in candidate_paths {
-                if still_referenced_paths.contains(&path) {
-                    continue;
-                }
-                let Ok(abs_path) = std::path::absolute(&path) else {
-                    continue;
+        before_unlink();
+
+        // Synchronize the final DB re-check and filesystem unlink under `blob_lock` (acquired
+        // before `conn`) so a blob concurrently re-staged after Phase 1 is never unlinked.
+        if !unreferenced_candidates.is_empty() {
+            if let Ok(root) = std::path::absolute(blobs_dir) {
+                let _blob_guard = self.blob_lock.lock();
+                let to_unlink: Vec<PathBuf> = {
+                    let conn = self.conn.lock();
+                    let mut paths = Vec::new();
+                    for (sha256, path) in unreferenced_candidates {
+                        let re_referenced: bool = conn
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM attachments WHERE sha256 = ?1 AND path = ?2)",
+                                params![sha256, path],
+                                |row| row.get(0),
+                            )
+                            .map_err(storage_err)?;
+                        if !re_referenced {
+                            paths.push(PathBuf::from(path));
+                        }
+                    }
+                    paths
                 };
-                if !abs_path.starts_with(&root) {
-                    continue;
-                }
-                if fs::symlink_metadata(&abs_path)
-                    .map(|m| m.file_type().is_file())
-                    .unwrap_or(false)
-                {
-                    if let Err(err) = fs::remove_file(&abs_path) {
-                        warn!(path = %abs_path.display(), error = %err, "failed to remove orphaned attachment blob");
-                    } else if let Some(parent) = abs_path.parent() {
-                        if parent != root.as_path() {
-                            let _ = fs::remove_dir(parent);
+
+                for path in to_unlink {
+                    let Ok(abs_path) = std::path::absolute(&path) else {
+                        continue;
+                    };
+                    if !abs_path.starts_with(&root) {
+                        continue;
+                    }
+                    if fs::symlink_metadata(&abs_path)
+                        .map(|m| m.file_type().is_file())
+                        .unwrap_or(false)
+                    {
+                        if let Err(err) = fs::remove_file(&abs_path) {
+                            warn!(path = %abs_path.display(), error = %err, "failed to remove orphaned attachment blob");
+                        } else if let Some(parent) = abs_path.parent() {
+                            if parent != root.as_path() {
+                                let _ = fs::remove_dir(parent);
+                            }
                         }
                     }
                 }
@@ -326,5 +367,40 @@ mod tests {
         assert_eq!(kept.path, orphan_shared.path);
         assert!(!Path::new(&orphan_unique.path).exists());
         store.validate_staged_attachments(&blobs, &[kept]).unwrap();
+    }
+
+    #[test]
+    fn gc_preserves_content_addressed_blob_concurrently_restaged_before_unlink() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let blobs = tmp.path().join("blobs");
+        let store = OllieStore::open_in_memory().unwrap();
+
+        let original = store
+            .stage_attachment_bytes(&blobs, "doc.txt", b"restaged-identical-content")
+            .unwrap();
+        let mut restaged: Option<AttachmentRef> = None;
+
+        // Simulate a concurrent re-stage of identical content landing right after GC's DB sweep
+        // commits and before GC acquires `blob_lock` to unlink unreferenced files.
+        let removed = store
+            .gc_orphaned_attachments_inner(&blobs, Duration::ZERO, || {
+                restaged = Some(
+                    store
+                        .stage_attachment_bytes(&blobs, "doc.txt", b"restaged-identical-content")
+                        .unwrap(),
+                );
+            })
+            .unwrap();
+
+        let restaged = restaged.expect("restaged attachment must be created");
+        assert_eq!(removed, 1);
+        assert_eq!(original.path, restaged.path);
+        assert!(
+            Path::new(&restaged.path).exists(),
+            "concurrently re-staged content-addressed blob must not be unlinked by GC"
+        );
+        store
+            .validate_staged_attachments(&blobs, &[restaged])
+            .unwrap();
     }
 }

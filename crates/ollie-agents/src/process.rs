@@ -163,6 +163,19 @@ pub async fn terminate_child(child: &mut Child) {
         }
     }
 
+    #[cfg(windows)]
+    {
+        if let Some(pid) = child.id().filter(|id| *id > 0) {
+            let mut cmd = Command::new("taskkill");
+            cmd.args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            let _ = tokio::time::timeout(Duration::from_secs(2), cmd.status()).await;
+        }
+    }
+
     // Issue kill signal and wait briefly for exit.
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;

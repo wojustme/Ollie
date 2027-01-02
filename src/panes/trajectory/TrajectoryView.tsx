@@ -57,6 +57,17 @@ interface TrajectoryViewProps {
   footer?: React.ReactNode;
 }
 
+interface TrajectoryVirtuosoContext {
+  footer?: React.ReactNode;
+}
+
+const TrajectoryFooter: React.FC<{ context?: TrajectoryVirtuosoContext }> = ({ context }) =>
+  context?.footer ? <div className="traj-footer">{context.footer}</div> : null;
+
+const TRAJECTORY_VIRTUOSO_COMPONENTS = {
+  Footer: TrajectoryFooter,
+};
+
 function tryFormatJson(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed || (!trimmed.startsWith("{") && !trimmed.startsWith("["))) {
@@ -843,6 +854,8 @@ export const TrajectoryView: React.FC<TrajectoryViewProps> = ({
     }
   };
 
+  const virtuosoContext = useMemo<TrajectoryVirtuosoContext>(() => ({ footer }), [footer]);
+
   const tokenTooltip =
     vm.summary.totalInputTokens > 0 || vm.summary.totalOutputTokens > 0
       ? zh
@@ -1058,15 +1071,14 @@ export const TrajectoryView: React.FC<TrajectoryViewProps> = ({
             ref={virtuosoRef}
             className="traj-virtuoso"
             data={filteredRows}
+            context={virtuosoContext}
             computeItemKey={(_, row) => row.rowId}
             atBottomThreshold={48}
             atBottomStateChange={(bottom) => {
               setAtBottom(bottom);
               onAtBottomChange?.(bottom);
             }}
-            components={{
-              Footer: footer ? () => <div className="traj-footer">{footer}</div> : undefined,
-            }}
+            components={TRAJECTORY_VIRTUOSO_COMPONENTS}
             itemContent={(_, row) => {
               const isExpanded = expandedIds.has(row.rowId);
               const isActive = activeRowId === row.rowId;

@@ -95,7 +95,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(
   ({ content, streaming = false, onOpenFile }) => {
     const previous = useRef<MarkdownStream | null>(null);
     const stream = useMemo(
-      () => (streaming ? updateMarkdownStream(previous.current, content) : null),
+      () => (streaming ? updateMarkdownStream(previous.current, content, { appendOnly: true }) : null),
       [content, streaming]
     );
     useLayoutEffect(() => {

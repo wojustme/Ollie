@@ -10,7 +10,14 @@ use thiserror::Error;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 pub const NOISE_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_SHA256";
-pub const NOISE_PROLOGUE: &[u8] = b"ollie-control-v1";
+pub const NOISE_PROLOGUE: &[u8] = b"ollie-control-v2";
+
+fn chunk_aad(chunk_index: u32, chunk_count: u32) -> [u8; 8] {
+    let mut ad = [0u8; 8];
+    ad[..4].copy_from_slice(&chunk_index.to_be_bytes());
+    ad[4..8].copy_from_slice(&chunk_count.to_be_bytes());
+    ad
+}
 
 const DH_LEN: usize = 32;
 const TAG_LEN: usize = 16;
@@ -225,8 +232,10 @@ impl NoiseTransport {
         let mut out = Vec::with_capacity(4 + plaintext.len() + chunks.len() * (TAG_LEN + 2));
         out.extend_from_slice(&chunk_count.to_be_bytes());
 
-        for chunk in chunks {
-            let ct = self.send_cipher.encrypt_with_ad(&[], chunk)?;
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let chunk_index = u32::try_from(idx).map_err(|_| NoiseError::FrameTooLarge)?;
+            let ad = chunk_aad(chunk_index, chunk_count);
+            let ct = self.send_cipher.encrypt_with_ad(&ad, chunk)?;
             let len_u16 = u16::try_from(ct.len())
                 .map_err(|_| NoiseError::InvalidFrame("noise chunk exceeded u16".into()))?;
             out.extend_from_slice(&len_u16.to_be_bytes());
@@ -239,7 +248,8 @@ impl NoiseTransport {
         if frame.len() < 4 {
             return Err(NoiseError::InvalidFrame("frame shorter than header".into()));
         }
-        let chunk_count = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+        let chunk_count_u32 = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
+        let chunk_count = chunk_count_u32 as usize;
         if chunk_count == 0
             || chunk_count > (MAX_FRAME_PLAINTEXT_BYTES / NOISE_CHUNK_PLAINTEXT_MAX) + 2
         {
@@ -249,7 +259,7 @@ impl NoiseTransport {
         let mut offset = 4usize;
         let mut out = Vec::new();
 
-        for _ in 0..chunk_count {
+        for idx in 0..chunk_count {
             if offset + 2 > frame.len() {
                 return Err(NoiseError::InvalidFrame("truncated chunk length".into()));
             }
@@ -258,9 +268,10 @@ impl NoiseTransport {
             if offset + chunk_len > frame.len() {
                 return Err(NoiseError::InvalidFrame("truncated chunk body".into()));
             }
+            let ad = chunk_aad(idx as u32, chunk_count_u32);
             let pt = self
                 .recv_cipher
-                .decrypt_with_ad(&[], &frame[offset..offset + chunk_len])?;
+                .decrypt_with_ad(&ad, &frame[offset..offset + chunk_len])?;
             offset += chunk_len;
             if out.len() + pt.len() > MAX_FRAME_PLAINTEXT_BYTES {
                 return Err(NoiseError::FrameTooLarge);
@@ -508,5 +519,53 @@ mod tests {
 
         let imposter = NoiseResponder::new(&imposter_host).unwrap();
         assert!(imposter.accept(&msg1, b"fake").is_err());
+    }
+
+    #[test]
+    fn chunk_splitting_tamper_is_rejected_by_aead_ad_binding() {
+        let host = StaticKeypair::generate().unwrap();
+        let phone = StaticKeypair::generate().unwrap();
+
+        let mut initiator = NoiseInitiator::new(&phone, host.public_key).unwrap();
+        let msg1 = initiator.write_initial(b"hi").unwrap();
+        let accepted = NoiseResponder::new(&host).unwrap().accept(&msg1, b"ok").unwrap();
+        let mut server_tx = accepted.transport;
+        let (mut client_tx, _) = initiator.finish(&accepted.reply_msg).unwrap();
+
+        // Encrypt a 2-chunk payload (> NOISE_CHUNK_PLAINTEXT_MAX).
+        let payload = vec![0x42u8; NOISE_CHUNK_PLAINTEXT_MAX + 64];
+        let frame = client_tx.encrypt_frame(&payload).unwrap();
+        let chunk_count = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
+        assert_eq!(chunk_count, 2);
+
+        // Extract the first encrypted chunk and forge a 1-chunk frame header for it.
+        let chunk0_len = u16::from_be_bytes([frame[4], frame[5]]) as usize;
+        let mut forged_first = Vec::with_capacity(4 + 2 + chunk0_len);
+        forged_first.extend_from_slice(&1u32.to_be_bytes());
+        forged_first.extend_from_slice(&frame[4..6 + chunk0_len]);
+
+        // Must fail AEAD authentication because chunk_count (1 != 2) is bound as AD!
+        assert!(server_tx.decrypt_frame(&forged_first).is_err());
+    }
+
+    #[test]
+    fn v1_prologue_client_cannot_handshake_with_v2_responder() {
+        let host = StaticKeypair::generate().unwrap();
+        let phone = StaticKeypair::generate().unwrap();
+
+        // Manually craft a Noise IK msg1 with legacy v1 prologue.
+        let mut sym = SymmetricState::initialize_ik(b"ollie-control-v1", &host.public_key);
+        let e = StaticKeypair::generate().unwrap();
+        let mut msg1 = Vec::new();
+        msg1.extend_from_slice(&e.public_key);
+        sym.mix_hash(&e.public_key);
+        let es = x25519_dh(&e.private_key, &host.public_key).unwrap();
+        sym.mix_key(&es).unwrap();
+        msg1.extend_from_slice(&sym.encrypt_and_hash(&phone.public_key).unwrap());
+        let ss = x25519_dh(&phone.private_key, &host.public_key).unwrap();
+        sym.mix_key(&ss).unwrap();
+        msg1.extend_from_slice(&sym.encrypt_and_hash(b"legacy").unwrap());
+
+        assert!(NoiseResponder::new(&host).unwrap().accept(&msg1, b"ok").is_err());
     }
 }

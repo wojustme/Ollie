@@ -21,6 +21,19 @@ use std::io::{self, BufRead, IsTerminal, Write};
 
 const MAX_STEPS: usize = 24;
 const MAX_TOOL_CALLS: usize = 48;
+/// Maximum number of alternating user/assistant messages retained in standalone REPL history.
+const MAX_HISTORY_MESSAGES: usize = 64;
+
+fn push_history_turn(history: &mut Vec<Value>, prompt: &str, answer: &str) {
+    history.push(json!({"role": "user", "content": prompt}));
+    history.push(json!({"role": "assistant", "content": answer}));
+    if history.len() > MAX_HISTORY_MESSAGES {
+        let excess = history.len() - MAX_HISTORY_MESSAGES;
+        // Trim an even number of entries so user/assistant pairs stay aligned.
+        let trim = (excess + (excess % 2)).min(history.len());
+        history.drain(..trim);
+    }
+}
 
 const HELP: &str = "\
 ollie-agent — Ollie built-in coding agent CLI
@@ -182,8 +195,7 @@ where
             last_usage = reply.usage;
         }
         if reply.calls.is_empty() {
-            history.push(json!({"role": "user", "content": prompt}));
-            history.push(json!({"role": "assistant", "content": answer}));
+            push_history_turn(history, prompt, &answer);
             return Ok(TurnResult {
                 answer,
                 tool_calls: total_tools,
@@ -197,40 +209,49 @@ where
         let mut results = Vec::with_capacity(reply.calls.len());
         let mut declined = false;
         for call in &reply.calls {
-            total_tools += 1;
-            let content = execute_standalone_call(
-                cfg,
-                call,
-                allow_actions,
-                &mut allow_turn,
-                &mut declined,
-                cancel,
-                &mut on_approve,
-            )
-            .await;
+            let content = if declined {
+                format!(
+                    "Error: {REJECTED} Skipped because an earlier tool call in this batch was declined."
+                )
+            } else {
+                total_tools += 1;
+                execute_standalone_call(
+                    cfg,
+                    call,
+                    allow_actions,
+                    &mut allow_turn,
+                    &mut declined,
+                    cancel,
+                    &mut on_approve,
+                )
+                .await
+            };
             results.push(json!({
                 "role": "tool",
                 "tool_call_id": call.id,
                 "content": content,
             }));
-            if declined {
-                break;
-            }
+        }
+        if cancel.is_cancelled() {
+            return Err("Cancelled".into());
         }
         followup.extend(reply.replay);
         append_tool_results(cfg.protocol, &mut followup, results);
         if declined {
             let final_body =
                 build_request_body(cfg, &system, &turn_messages, &followup, false, false);
-            let summary = stream_completion(http, cfg, &final_body, |d| on_delta(d)).await?;
+            let summary = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("Cancelled".into()),
+                res = stream_completion(http, cfg, &final_body, |d| on_delta(d)) => res?,
+            };
             if !summary.text.is_empty() {
                 if !answer.is_empty() {
                     answer.push('\n');
                 }
                 answer.push_str(&summary.text);
             }
-            history.push(json!({"role": "user", "content": prompt}));
-            history.push(json!({"role": "assistant", "content": answer}));
+            push_history_turn(history, prompt, &answer);
             return Ok(TurnResult {
                 answer,
                 tool_calls: total_tools,
@@ -635,5 +656,159 @@ mode = "accept_edits"
         assert_eq!(cfg.api_key, "local-token");
         assert_eq!(cfg.model, "internal-claude");
         assert_eq!(cfg.mode, AgentExecutionMode::AcceptEdits);
+    }
+
+    #[tokio::test]
+    async fn multi_tool_decline_emits_tool_results_for_all_calls_in_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "old a\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "old b\n").unwrap();
+
+        let step1 = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_a",
+                                "type": "function",
+                                "function": {
+                                    "name": ollie_core::TOOL_EDIT_FILE,
+                                    "arguments": json!({
+                                        "path": "a.txt",
+                                        "oldText": "old a",
+                                        "newText": "new a"
+                                    }).to_string()
+                                }
+                            },
+                            {
+                                "index": 1,
+                                "id": "call_b",
+                                "type": "function",
+                                "function": {
+                                    "name": ollie_core::TOOL_EDIT_FILE,
+                                    "arguments": json!({
+                                        "path": "b.txt",
+                                        "oldText": "old b",
+                                        "newText": "new b"
+                                    }).to_string()
+                                }
+                            }
+                        ]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            })
+        );
+        let step2 = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": { "content": "Stopped after decline." },
+                    "finish_reason": "stop"
+                }]
+            })
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let bodies_clone = Arc::clone(&captured_bodies);
+        let responses = [step1, step2];
+        let idx = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let step = idx.fetch_add(1, Ordering::SeqCst);
+                let Some(body) = responses.get(step).cloned() else {
+                    break;
+                };
+                let bodies_inner = Arc::clone(&bodies_clone);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    if let Some((_, json_part)) = raw.split_once("\r\n\r\n") {
+                        if let Ok(val) = serde_json::from_str::<Value>(json_part) {
+                            bodies_inner.lock().unwrap().push(val);
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let cfg = StandaloneConfig {
+            protocol: LlmProtocol::OpenaiCompletions,
+            base_url: format!("http://{addr}"),
+            api_key: "test-key".into(),
+            model: "custom-model".into(),
+            effort: None,
+            mode: AgentExecutionMode::Supervised,
+            cwd: dir.path().canonicalize().unwrap(),
+            max_tokens: 1024,
+            deepseek: false,
+        };
+        let http = build_http_client().unwrap();
+        let mut history = Vec::new();
+        let mut approve_calls = 0usize;
+        let res = run_turn(
+            &http,
+            &cfg,
+            &mut history,
+            "edit both files",
+            &CancellationToken::new(),
+            |_| {},
+            |_, _| {
+                approve_calls += 1;
+                ApprovalAnswer::Deny
+            },
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(approve_calls, 1, "second call must not prompt after decline");
+        assert_eq!(res.answer, "Stopped after decline.");
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "old a\n");
+        assert_eq!(std::fs::read_to_string(dir.path().join("b.txt")).unwrap(), "old b\n");
+
+        let bodies = captured_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        let msgs = bodies[1]["messages"].as_array().unwrap();
+        let tool_ids: Vec<&str> = msgs
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["tool_call_id"].as_str())
+            .collect();
+        assert_eq!(
+            tool_ids,
+            vec!["call_a", "call_b"],
+            "follow-up request must include tool_result for every call in batch"
+        );
+    }
+
+    #[test]
+    fn repl_history_is_bounded_and_preserves_user_assistant_pairs() {
+        let mut history = Vec::new();
+        for i in 0..50 {
+            push_history_turn(&mut history, &format!("u{i}"), &format!("a{i}"));
+        }
+        assert_eq!(history.len(), MAX_HISTORY_MESSAGES);
+        assert_eq!(history[0]["role"], "user");
+        assert_eq!(history[1]["role"], "assistant");
+        assert_eq!(history.last().unwrap()["content"], "a49");
     }
 }

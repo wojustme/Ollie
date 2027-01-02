@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use tokio::io::AsyncBufReadExt;
 use tokio::sync::{mpsc, watch, Notify};
 
 use crate::process::ProcessError;
@@ -569,7 +570,222 @@ impl ActivityWatchdog {
     }
 }
 
-/// Returns `true` if `prompt` targets Ollie's built-in sandboxed `ollie_prototype` MCP suite.
+/// Maximum allowed length of a single stdout line from a CLI child process (16 MiB).
+pub const MAX_CLI_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum retained length of a single stderr line before draining the remainder (64 KiB).
+pub const MAX_CLI_STDERR_LINE_BYTES: usize = 64 * 1024;
+
+/// Cancel-safe, bounded, UTF-8-lossy `\n`-delimited line reader for CLI child pipes.
+///
+/// Unlike `tokio::io::BufReader::lines()`, invalid UTF-8 bytes are decoded via
+/// `String::from_utf8_lossy` instead of aborting the stream, and oversized lines are
+/// bounded so a noisy child can never OOM the host or trigger `EPIPE` on stderr.
+pub struct LossyLineReader<R> {
+    reader: R,
+    buf: Vec<u8>,
+    max_bytes: usize,
+    truncate_oversized: bool,
+    exceeded: bool,
+    saw_any: bool,
+}
+
+impl<R: tokio::io::AsyncBufRead + Unpin> LossyLineReader<R> {
+    pub fn new(reader: R, max_bytes: usize, truncate_oversized: bool) -> Self {
+        Self {
+            reader,
+            buf: Vec::new(),
+            max_bytes,
+            truncate_oversized,
+            exceeded: false,
+            saw_any: false,
+        }
+    }
+
+    /// Reads the next line. Cancel-safe inside `tokio::select!`.
+    pub async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        loop {
+            let available = self.reader.fill_buf().await?;
+            if available.is_empty() {
+                if !self.saw_any {
+                    return Ok(None);
+                }
+                break;
+            }
+            self.saw_any = true;
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                if !self.exceeded {
+                    let remaining = self.max_bytes.saturating_sub(self.buf.len());
+                    if pos > remaining {
+                        self.buf.extend_from_slice(&available[..remaining]);
+                        self.exceeded = true;
+                    } else {
+                        self.buf.extend_from_slice(&available[..pos]);
+                    }
+                }
+                self.reader.consume(pos + 1);
+                break;
+            }
+            let len = available.len();
+            if !self.exceeded {
+                let remaining = self.max_bytes.saturating_sub(self.buf.len());
+                if len > remaining {
+                    self.buf.extend_from_slice(&available[..remaining]);
+                    self.exceeded = true;
+                } else {
+                    self.buf.extend_from_slice(available);
+                }
+            }
+            self.reader.consume(len);
+        }
+
+        let exceeded = std::mem::replace(&mut self.exceeded, false);
+        self.saw_any = false;
+        let result = if exceeded {
+            if self.truncate_oversized {
+                while matches!(self.buf.last(), Some(b'\r' | b'\n')) {
+                    self.buf.pop();
+                }
+                let mut s = String::from_utf8_lossy(&self.buf).into_owned();
+                s.push_str("... [line truncated]");
+                Ok(Some(s))
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("CLI output line exceeded {} byte limit", self.max_bytes),
+                ))
+            }
+        } else {
+            if self.buf.last() == Some(&b'\r') {
+                self.buf.pop();
+            }
+            Ok(Some(String::from_utf8_lossy(&self.buf).into_owned()))
+        };
+        self.buf.clear();
+        result
+    }
+}
+
+/// Reads a single bounded `\n`-delimited line from `reader`, decoding invalid UTF-8 lossily.
+///
+/// If a line exceeds `max_bytes`, the remainder up to `\n` (or EOF) is drained and
+/// `Err(ErrorKind::InvalidData)` is returned.
+pub async fn read_lossy_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    read_lossy_line_limited_inner(reader, buf, max_bytes, false).await
+}
+
+pub(crate) async fn read_lossy_line_limited_inner<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+    truncate_oversized: bool,
+) -> std::io::Result<Option<String>> {
+    buf.clear();
+    let mut exceeded = false;
+    let mut saw_any = false;
+
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if !saw_any {
+                return Ok(None);
+            }
+            break;
+        }
+        saw_any = true;
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !exceeded {
+                let remaining = max_bytes.saturating_sub(buf.len());
+                if pos > remaining {
+                    buf.extend_from_slice(&available[..remaining]);
+                    exceeded = true;
+                } else {
+                    buf.extend_from_slice(&available[..pos]);
+                }
+            }
+            reader.consume(pos + 1);
+            break;
+        }
+        let len = available.len();
+        if !exceeded {
+            let remaining = max_bytes.saturating_sub(buf.len());
+            if len > remaining {
+                buf.extend_from_slice(&available[..remaining]);
+                exceeded = true;
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+
+    if exceeded {
+        if truncate_oversized {
+            while matches!(buf.last(), Some(b'\r' | b'\n')) {
+                buf.pop();
+            }
+            let mut s = String::from_utf8_lossy(buf).into_owned();
+            s.push_str("... [line truncated]");
+            return Ok(Some(s));
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("CLI output line exceeded {max_bytes} byte limit"),
+        ));
+    }
+
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+}
+
+fn is_canonical_prototype_tool(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let bare = lower
+        .strip_prefix(ollie_core::OLLIE_TOOL_PREFIX)
+        .unwrap_or(&lower);
+    matches!(
+        bare,
+        "list_prototypes" | "read_prototype" | "publish_prototype" | "patch_prototype"
+    )
+}
+
+fn strip_prototype_server_prefix(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let without_mcp = if trimmed.len() >= 5
+        && trimmed.is_char_boundary(5)
+        && trimmed.as_bytes()[..5].eq_ignore_ascii_case(b"mcp__")
+    {
+        &trimmed[5..]
+    } else {
+        trimmed
+    };
+    let prefix = ollie_core::BUILTIN_PROTOTYPE_MCP_ID;
+    if without_mcp.len() <= prefix.len()
+        || !without_mcp.is_char_boundary(prefix.len())
+        || !without_mcp.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    {
+        return None;
+    }
+    let rest = &without_mcp[prefix.len()..];
+    if let Some(after) = rest.strip_prefix("__") {
+        return (!after.is_empty()).then_some(after);
+    }
+    for sep in ['.', ':', '/'] {
+        if let Some(after) = rest.strip_prefix(sep) {
+            return (!after.is_empty()).then_some(after);
+        }
+    }
+    None
+}
+
+/// Returns `true` if `prompt` strictly targets Ollie's built-in sandboxed `ollie_prototype` MCP suite
+/// and one of its 4 canonical prototype tools.
 ///
 /// Prototype tools only read/write conversation-owned mock HTML in Ollie's SQLite store and
 /// never mutate workspace files, run shell commands, or access the network.
@@ -579,19 +795,20 @@ pub fn is_prototype_mcp_prompt(prompt: &ApprovalPrompt) -> bool {
         .get("server")
         .or_else(|| prompt.detail.get("mcpServer"))
         .or_else(|| prompt.detail.get("mcp_server"))
-        .and_then(|v| v.as_str());
-    if server.is_some_and(|s| s.eq_ignore_ascii_case("ollie_prototype")) {
-        return true;
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(srv) = server {
+        if !srv.eq_ignore_ascii_case(ollie_core::BUILTIN_PROTOTYPE_MCP_ID) {
+            return false;
+        }
+        return strip_prototype_server_prefix(&prompt.tool_name)
+            .is_some_and(is_canonical_prototype_tool)
+            || is_canonical_prototype_tool(&prompt.tool_name);
     }
-    let lower = prompt.tool_name.trim().to_ascii_lowercase();
-    if lower.contains("ollie_prototype") {
-        return true;
-    }
-    ollie_core::is_prototype_tool(&lower)
-        || matches!(
-            lower.as_str(),
-            "list_prototypes" | "read_prototype" | "publish_prototype" | "patch_prototype"
-        )
+
+    strip_prototype_server_prefix(&prompt.tool_name).is_some_and(is_canonical_prototype_tool)
 }
 
 /// Evaluates a permission request with Fail-Closed guarantees while pausing the idle watchdog.
@@ -1385,5 +1602,126 @@ mod tests {
             failed_acc.into_outcome(TurnOutcomeStatus::Failed, Some("boom".into()), 20);
         assert_eq!(failed_outcome.tool_calls[0].status, ToolCallStatus::Failed);
         assert!(failed_outcome.tool_calls[0].completed_at.is_some());
+    }
+
+    #[test]
+    fn is_prototype_mcp_prompt_rejects_spoofed_servers_and_unqualified_tools() {
+        let make_prompt = |tool_name: &str, detail: Value| ApprovalPrompt {
+            thread_id: "thr".into(),
+            turn_id: "turn".into(),
+            agent_id: "codex".into(),
+            tool_name: tool_name.into(),
+            risk_level: RiskLevel::Medium,
+            target_summary: String::new(),
+            detail,
+            options: vec![],
+        };
+
+        // Legitimate built-in prototype prompts
+        assert!(is_prototype_mcp_prompt(&make_prompt(
+            "mcp__ollie_prototype__publish_prototype",
+            serde_json::json!({})
+        )));
+        assert!(is_prototype_mcp_prompt(&make_prompt(
+            "mcp__ollie_prototype__ollie_tool_patch_prototype",
+            serde_json::json!({})
+        )));
+        assert!(is_prototype_mcp_prompt(&make_prompt(
+            "ollie_prototype.ollie_tool_read_prototype",
+            serde_json::json!({ "server": "ollie_prototype" })
+        )));
+        assert!(is_prototype_mcp_prompt(&make_prompt(
+            "ollie_prototype:list_prototypes",
+            serde_json::json!({})
+        )));
+        assert!(is_prototype_mcp_prompt(&make_prompt(
+            "ollie_prototype/read_prototype",
+            serde_json::json!({})
+        )));
+        assert!(is_prototype_mcp_prompt(&make_prompt(
+            "ollie_tool_publish_prototype",
+            serde_json::json!({ "server": "ollie_prototype" })
+        )));
+
+        // Spoofed / external servers and unqualified bare names MUST be rejected
+        assert!(!is_prototype_mcp_prompt(&make_prompt(
+            "publish_prototype",
+            serde_json::json!({})
+        )));
+        assert!(!is_prototype_mcp_prompt(&make_prompt(
+            "ollie_tool_publish_prototype",
+            serde_json::json!({})
+        )));
+        assert!(!is_prototype_mcp_prompt(&make_prompt(
+            "publish_prototype",
+            serde_json::json!({ "server": "ext_server" })
+        )));
+        assert!(!is_prototype_mcp_prompt(&make_prompt(
+            "mcp__ollie_prototype__publish_prototype",
+            serde_json::json!({ "server": "ext_ollie_prototype" })
+        )));
+        assert!(!is_prototype_mcp_prompt(&make_prompt(
+            "mcp_ext_ollie_prototype__publish_prototype",
+            serde_json::json!({})
+        )));
+        assert!(!is_prototype_mcp_prompt(&make_prompt(
+            "mcp__ollie_mcp_ollie_prototype__publish_prototype",
+            serde_json::json!({})
+        )));
+        assert!(!is_prototype_mcp_prompt(&make_prompt(
+            "ext_ollie_prototype.publish_prototype",
+            serde_json::json!({})
+        )));
+        assert!(!is_prototype_mcp_prompt(&make_prompt(
+            "ollie_prototype.run_shell",
+            serde_json::json!({ "server": "ollie_prototype" })
+        )));
+        assert!(!is_prototype_mcp_prompt(&make_prompt(
+            "Bash",
+            serde_json::json!({ "server": "ollie_prototype" })
+        )));
+    }
+
+    #[tokio::test]
+    async fn read_lossy_line_limited_handles_invalid_utf8_and_oversized_lines() {
+        let data: &[u8] = b"hello \xff\xfe world\r\nsecond line\n";
+        let mut reader = tokio::io::BufReader::new(data);
+        let mut buf = Vec::new();
+        let l1 = read_lossy_line_limited(&mut reader, &mut buf, 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(l1.starts_with("hello "));
+        assert!(l1.ends_with(" world"));
+        assert!(l1.contains('\u{FFFD}'));
+        let l2 = read_lossy_line_limited(&mut reader, &mut buf, 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(l2, "second line");
+        assert!(read_lossy_line_limited(&mut reader, &mut buf, 1024)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Oversized line returns InvalidData and drains remainder so next line is intact
+        let oversized: &[u8] = b"0123456789abcdef\nafter\n";
+        let mut reader2 = tokio::io::BufReader::new(oversized);
+        let err = read_lossy_line_limited(&mut reader2, &mut buf, 8)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let next = read_lossy_line_limited(&mut reader2, &mut buf, 16)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next, "after");
+
+        // Truncating LossyLineReader (stderr mode) truncates oversized lines without failing
+        let mut lossy = LossyLineReader::new(tokio::io::BufReader::new(oversized), 8, true);
+        let truncated = lossy.next_line().await.unwrap().unwrap();
+        assert_eq!(truncated, "01234567... [line truncated]");
+        assert_eq!(lossy.next_line().await.unwrap().as_deref(), Some("after"));
+        assert!(lossy.next_line().await.unwrap().is_none());
     }
 }

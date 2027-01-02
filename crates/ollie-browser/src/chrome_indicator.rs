@@ -15,6 +15,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_millis(800);
 pub(crate) struct Indicator {
     tx: mpsc::UnboundedSender<Change>,
     stop: watch::Sender<bool>,
+    done: watch::Receiver<bool>,
 }
 
 enum Change {
@@ -50,6 +51,7 @@ impl Indicator {
     pub(crate) fn start(client: CdpClient, locale: &str) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let (stop, mut stopped) = watch::channel(false);
+        let (done_tx, done) = watch::channel(false);
         let mut display = Display {
             world: format!("ollie-{}", uuid::Uuid::new_v4()),
             english: locale == "en-US",
@@ -67,8 +69,9 @@ impl Indicator {
                 let _ = timeout(COMMAND_TIMEOUT, client.close()).await;
             }
             client.disconnect();
+            let _ = done_tx.send(true);
         });
-        Self { tx, stop }
+        Self { tx, stop, done }
     }
 
     pub(crate) fn select(&self, target: &str) {
@@ -118,6 +121,15 @@ impl Indicator {
     pub(crate) fn stop(&self) {
         self.stop.send_replace(true);
     }
+
+    pub(crate) async fn stop_and_wait(&self) {
+        self.stop.send_replace(true);
+        let mut done = self.done.clone();
+        if *done.borrow() {
+            return;
+        }
+        let _ = timeout(COMMAND_TIMEOUT * 3, done.changed()).await;
+    }
 }
 
 #[derive(Default)]
@@ -139,9 +151,10 @@ impl Tab {
         ttl: u64,
     ) -> BrowserResult<()> {
         if self.session.is_none() && ttl > 0 {
-            // Wait for the actual attachment instead of repeatedly attaching on
-            // a short display timeout. Shutdown can still close the whole socket.
-            let sid = crate::session::attach_to_target(client, id).await?;
+            // Bound attachment with COMMAND_TIMEOUT so a single slow or hung tab
+            // never stalls Indicator::hide() for screenshots on healthy tabs.
+            let sid =
+                crate::session::attach_to_target_with_timeout(client, id, COMMAND_TIMEOUT).await?;
             self.session = Some(sid.clone());
             client
                 .send_with_timeout("Page.enable", json!({}), Some(&sid), COMMAND_TIMEOUT)

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUp,
@@ -25,7 +25,11 @@ import type {
   TurnRecord,
 } from "../ipc/types.ts";
 import { getAgentMeta } from "../utils/agents.ts";
-import type { ThreadQueueState } from "./model.ts";
+import {
+  isMobileDraftThreadId,
+  resolveMobileSlashCommands,
+  type ThreadQueueState,
+} from "./model.ts";
 import {
   formatMobileEffort,
   formatMobileSpeed,
@@ -127,8 +131,25 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
   const [plusOpen, setPlusOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const draftRef = useRef(draft);
+  const attachmentsRef = useRef(attachments);
+  const sendingRef = useRef(false);
+  const prevThreadIdRef = useRef(thread.threadId);
+  draftRef.current = draft;
+  attachmentsRef.current = attachments;
 
   useEffect(() => {
+    const prevId = prevThreadIdRef.current;
+    prevThreadIdRef.current = thread.threadId;
+    // Preserve in-flight draft prompt/attachments when a draft materializes into a real thread
+    // mid-send so failed config/sendMessage calls never wipe user input.
+    if (
+      sendingRef.current &&
+      isMobileDraftThreadId(prevId) &&
+      !isMobileDraftThreadId(thread.threadId)
+    ) {
+      return;
+    }
     setDraft("");
     setAttachments([]);
     setEditingRequestId(null);
@@ -209,60 +230,67 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
       ? draft.slice(1).toLowerCase()
       : null;
 
-  const slashItems = useMemo(() => {
-    const items = [
-      {
-        cmd: "/plan",
-        desc: "切换至「仅规划（只读）」",
-        run: () => void onUpdateConfig({ executionMode: "plan" }),
-      },
-      {
-        cmd: "/supervised",
-        desc: "切换至「每次确认」",
-        run: () => void onUpdateConfig({ executionMode: "supervised" }),
-      },
-      {
-        cmd: "/edits",
-        desc: "切换至「自动编辑」",
-        run: () => void onUpdateConfig({ executionMode: "accept_edits" }),
-      },
-      {
-        cmd: "/auto",
-        desc: "切换至「自动执行」",
-        run: () => void onUpdateConfig({ executionMode: "auto" }),
-      },
-      {
-        cmd: "/diff",
-        desc: "切换到代码变更视图",
-        run: () => onOpenChangesTab(),
-      },
-      {
-        cmd: "/git-diff",
-        desc: "插入 @git:diff 引用当前变更",
-        run: () => setDraft("@git:diff "),
-      },
-      {
-        cmd: "/git-branch",
-        desc: "插入 @git:branch 引用分支上下文",
-        run: () => setDraft("@git:branch "),
-      },
-      {
-        cmd: "/new",
-        desc: "在当前项目下新建会话",
-        run: () => onCreateNewThread(),
-      },
-    ];
-    if (slashFilter === null) return [];
-    return items.filter(
-      (i) => i.cmd.slice(1).includes(slashFilter) || i.desc.toLowerCase().includes(slashFilter)
-    );
-  }, [slashFilter, onUpdateConfig, onOpenChangesTab, onCreateNewThread]);
-
   const ModeIcon = MODE_ICONS[thread.executionMode];
   const interactive = !thread.archived && (!project?.ssh || sshConnected);
   const hasQueue = Boolean(queue && queue.entries.length > 0);
   const queueing = isRunning || hasQueue;
   const isEditingQueue = Boolean(editingRequestId);
+
+  const slashItems = useMemo(() => {
+    const allowed = resolveMobileSlashCommands({
+      filter: slashFilter,
+      thread,
+      project,
+      canWrite,
+      interactive,
+      canManageThread,
+      isRunning,
+      allowElevation,
+    });
+    return allowed.map((entry) => ({
+      ...entry,
+      run: () => {
+        switch (entry.cmd) {
+          case "/plan":
+            void onUpdateConfig({ executionMode: "plan" }).catch(() => {});
+            break;
+          case "/supervised":
+            void onUpdateConfig({ executionMode: "supervised" }).catch(() => {});
+            break;
+          case "/edits":
+            void onUpdateConfig({ executionMode: "accept_edits" }).catch(() => {});
+            break;
+          case "/auto":
+            void onUpdateConfig({ executionMode: "auto" }).catch(() => {});
+            break;
+          case "/diff":
+            onOpenChangesTab();
+            break;
+          case "/git-diff":
+            setDraft("@git:diff ");
+            break;
+          case "/git-branch":
+            setDraft("@git:branch ");
+            break;
+          case "/new":
+            onCreateNewThread();
+            break;
+        }
+      },
+    }));
+  }, [
+    slashFilter,
+    thread,
+    project,
+    canWrite,
+    interactive,
+    canManageThread,
+    isRunning,
+    allowElevation,
+    onUpdateConfig,
+    onOpenChangesTab,
+    onCreateNewThread,
+  ]);
 
   const canSubmit =
     canWrite &&
@@ -271,8 +299,11 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
     !uploading &&
     (draft.trim().length > 0 || attachments.length > 0);
 
-  const beginQueuedEdit = (entry: QueueEntry) => {
-    savedDraftRef.current = { prompt: draft, attachments: attachments.slice() };
+  const beginQueuedEdit = useCallback((entry: QueueEntry) => {
+    savedDraftRef.current = {
+      prompt: draftRef.current,
+      attachments: attachmentsRef.current.slice(),
+    };
     setEditingRequestId(entry.requestId);
     setDraft(entry.input.prompt);
     setAttachments((entry.input.attachments ?? []).slice());
@@ -282,9 +313,9 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
       el.focus();
       el.setSelectionRange(el.value.length, el.value.length);
     });
-  };
+  }, []);
 
-  const finishQueuedEditUi = () => {
+  const finishQueuedEditUi = useCallback(() => {
     setEditingRequestId(null);
     if (savedDraftRef.current) {
       setDraft(savedDraftRef.current.prompt);
@@ -294,12 +325,13 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
       setDraft("");
       setAttachments([]);
     }
-  };
+  }, []);
 
   const handleSubmit = async () => {
     if (!canSubmit) return;
     const text = draft.trim();
     const files = attachments.slice();
+    sendingRef.current = true;
     setSending(true);
     try {
       if (editingRequestId) {
@@ -310,7 +342,10 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
         setDraft("");
         setAttachments([]);
       }
+    } catch {
+      // Parent notifies errors; keep draft/attachments intact so user can retry without losing text.
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
@@ -323,6 +358,8 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
     try {
       const staged = await onUploadImage(file);
       setAttachments((prev) => [...prev, staged]);
+    } catch {
+      // Parent notifies errors; avoid unhandled promise rejection.
     } finally {
       setUploading(false);
     }

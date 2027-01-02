@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::Child;
 use tokio::sync::mpsc;
 
@@ -25,11 +25,12 @@ use crate::process::{spawn_agent_process, terminate_child};
 use crate::protocol::normalizer::{parse_json_object, ParsedProtocolEvent};
 use crate::protocol::{
     classify_risk_level, compute_env_hash, compute_mcp_signature, emit_event, evaluate_permission,
-    evaluate_question, extract_usage_from_value, is_rate_limit_message, ActivityWatchdog,
-    AgentError, AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest,
-    ApprovalOptionHint, ApprovalOptionKind, ApprovalPrompt, CancellationToken, PermissionGate,
-    QuestionGate, QuestionPrompt, ResolvedMcpServer, TurnAccumulator, TurnOutcomeStatus,
-    DEFAULT_WARM_POOL_TTL, OLLIE_CLIENT_VERSION,
+    evaluate_question, extract_usage_from_value, is_rate_limit_message, read_lossy_line_limited,
+    read_lossy_line_limited_inner, ActivityWatchdog, AgentError, AgentEventCallback,
+    AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest, ApprovalOptionHint, ApprovalOptionKind,
+    ApprovalPrompt, CancellationToken, PermissionGate, QuestionGate, QuestionPrompt,
+    ResolvedMcpServer, TurnAccumulator, TurnOutcomeStatus, DEFAULT_WARM_POOL_TTL,
+    MAX_CLI_LINE_BYTES, MAX_CLI_STDERR_LINE_BYTES, OLLIE_CLIENT_VERSION,
 };
 
 /// Declarative ACP dialect configuration for translating unified modes & config option IDs.
@@ -866,8 +867,16 @@ impl WarmAcpProcess {
         // Stderr drainer task
         let stderr_clone = stderr_buf.clone();
         let stderr_handle = tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let mut reader = BufReader::new(stderr);
+            let mut line_buf = Vec::new();
+            while let Ok(Some(line)) = read_lossy_line_limited_inner(
+                &mut reader,
+                &mut line_buf,
+                MAX_CLI_STDERR_LINE_BYTES,
+                true,
+            )
+            .await
+            {
                 let mut buf = stderr_clone.lock();
                 if !buf.is_empty() {
                     buf.push('\n');
@@ -889,8 +898,11 @@ impl WarmAcpProcess {
         let stderr_for_exit = stderr_buf.clone();
         let binary_name = binary.to_string();
         let reader_handle = tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let mut reader = BufReader::new(stdout);
+            let mut line_buf = Vec::new();
+            while let Ok(Some(line)) =
+                read_lossy_line_limited(&mut reader, &mut line_buf, MAX_CLI_LINE_BYTES).await
+            {
                 let Ok(Value::Object(frame)) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };

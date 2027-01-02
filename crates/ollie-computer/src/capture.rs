@@ -2,6 +2,7 @@
 //! JPEG encoding, disk persistence with ring-buffer + 24h TTL pruning, and HUD visibility hook.
 
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -9,7 +10,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, Rgba, RgbaImage};
+use image::{ExtendedColorType, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -83,13 +84,20 @@ pub fn compute_thumbnail_and_diff(
 ) -> (FrameThumb, Option<ScreenshotDiff>) {
     let thumb_w = full_w.clamp(1, THUMB_W);
     let thumb_h = full_h.clamp(1, THUMB_H);
-    let small = DynamicImage::ImageRgba8(img.clone())
-        .resize_exact(thumb_w, thumb_h, FilterType::Triangle)
-        .to_luma8();
+    let resized = image::imageops::resize(img, thumb_w, thumb_h, FilterType::Triangle);
+    let mut luma = Vec::with_capacity((thumb_w as usize).saturating_mul(thumb_h as usize));
+    for px in resized.pixels() {
+        let y = ((u32::from(px[0]) * 299
+            + u32::from(px[1]) * 587
+            + u32::from(px[2]) * 114
+            + 500)
+            / 1000) as u8;
+        luma.push(y);
+    }
     let curr = FrameThumb {
         width: thumb_w,
         height: thumb_h,
-        luma: small.into_raw(),
+        luma,
     };
     let Some(prev) = prev.filter(|p| p.width == curr.width && p.height == curr.height) else {
         return (curr, None);
@@ -251,13 +259,54 @@ pub fn draw_cursor_crosshair(img: &mut RgbaImage, x: f64, y: f64) {
 
 /// Encode an RGBA image to JPEG bytes at the requested quality (1..=100).
 pub fn encode_jpeg(img: &RgbaImage, quality: u8) -> ComputerResult<Vec<u8>> {
-    let rgb = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+    let (w, h) = img.dimensions();
+    let mut rgb_bytes =
+        Vec::with_capacity((w as usize).saturating_mul(h as usize).saturating_mul(3));
+    for px in img.pixels() {
+        rgb_bytes.extend_from_slice(&px.0[..3]);
+    }
     let mut out = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
     encoder
-        .encode_image(&rgb)
+        .encode(&rgb_bytes, w, h, ExtendedColorType::Rgb8)
         .map_err(|err| ComputerError::CaptureFailed(format!("JPEG encode failed: {err}")))?;
     Ok(out)
+}
+
+/// Compute a content-region fingerprint for a base64-encoded PNG/JPEG window screenshot,
+/// excluding the top ~4% titlebar strip (matching [`compute_thumbnail_and_diff`]) so focusing
+/// an unfocused macOS window (traffic lights / titlebar tint repaint) does not cause false
+/// mismatches during click recovery or unchanged-streak detection.
+///
+/// Falls back to hashing `base64_data` directly if decoding fails (e.g. synthetic test payloads).
+pub fn content_fingerprint_base64(base64_data: &str) -> u64 {
+    if let Ok(bytes) = BASE64_STANDARD.decode(base64_data) {
+        if let Ok(img) = image::load_from_memory(&bytes) {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            // Exclude top ~4% titlebar strip (matching Native mode capture.rs).
+            let skip_top = if h >= 40 {
+                (h / 25).max(3)
+            } else if h >= 25 {
+                h / 25
+            } else {
+                0
+            };
+            let mut h_state = DefaultHasher::new();
+            w.hash(&mut h_state);
+            h.hash(&mut h_state);
+            let row_bytes = (w as usize).saturating_mul(4);
+            let start_offset = (skip_top as usize).saturating_mul(row_bytes);
+            let raw = rgba.as_raw();
+            if start_offset < raw.len() {
+                raw[start_offset..].hash(&mut h_state);
+            }
+            return h_state.finish();
+        }
+    }
+    let mut h_state = DefaultHasher::new();
+    base64_data.hash(&mut h_state);
+    h_state.finish()
 }
 
 /// Process a [`RawCapture`] into a downscaled JPEG screenshot, persist to `screenshots_dir`,
@@ -667,5 +716,42 @@ mod tests {
         assert!(d3.changed_ratio > 0.01);
         let region = d3.changed_region.expect("changed region");
         assert!(region.x >= 380 && region.y >= 280);
+    }
+
+    #[test]
+    fn content_fingerprint_excludes_top_titlebar_strip_but_detects_content_changes() {
+        use image::codecs::png::PngEncoder;
+        use image::ImageEncoder;
+
+        let encode_b64 = |img: &RgbaImage| {
+            let mut buf = Vec::new();
+            PngEncoder::new(&mut buf)
+                .write_image(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgba8)
+                .unwrap();
+            BASE64_STANDARD.encode(&buf)
+        };
+
+        let base = RgbaImage::from_pixel(400, 300, Rgba([245, 245, 245, 255]));
+        // Repaint macOS traffic lights inside the top 4% titlebar strip (rows 0..12)
+        let mut focused_titlebar = base.clone();
+        for y in 2..10 {
+            for x in 10..60 {
+                focused_titlebar.put_pixel(x, y, Rgba([255, 95, 86, 255]));
+            }
+        }
+        assert_eq!(
+            content_fingerprint_base64(&encode_b64(&base)),
+            content_fingerprint_base64(&encode_b64(&focused_titlebar)),
+            "titlebar traffic-light repaint should not alter content fingerprint"
+        );
+
+        // Changing a single content pixel below the titlebar MUST change the fingerprint
+        let mut changed_content = focused_titlebar.clone();
+        changed_content.put_pixel(200, 150, Rgba([10, 20, 30, 255]));
+        assert_ne!(
+            content_fingerprint_base64(&encode_b64(&base)),
+            content_fingerprint_base64(&encode_b64(&changed_content)),
+            "content change below titlebar must change fingerprint"
+        );
     }
 }

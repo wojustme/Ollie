@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Child;
 use tokio::sync::mpsc;
 
@@ -21,10 +21,11 @@ use crate::protocol::normalizer::{parse_protocol_line, ParsedProtocolEvent};
 use crate::protocol::{
     build_prompt_with_context, classify_risk_level, collect_attachment_dirs, compute_env_hash,
     compute_mcp_signature, emit_event, evaluate_permission, evaluate_question,
-    is_rate_limit_message, ActivityWatchdog, AgentError, AgentEventCallback, AgentRuntimeEvent,
-    AgentTurnOutcome, AgentTurnRequest, ApprovalPrompt, CancellationToken, PermissionGate,
-    QuestionGate, QuestionPrompt, ResolvedMcpServer, TurnAccumulator, TurnOutcomeStatus,
-    DEFAULT_WARM_POOL_TTL,
+    is_rate_limit_message, read_lossy_line_limited, read_lossy_line_limited_inner,
+    ActivityWatchdog, AgentError, AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome,
+    AgentTurnRequest, ApprovalPrompt, CancellationToken, PermissionGate, QuestionGate,
+    QuestionPrompt, ResolvedMcpServer, TurnAccumulator, TurnOutcomeStatus, DEFAULT_WARM_POOL_TTL,
+    MAX_CLI_LINE_BYTES, MAX_CLI_STDERR_LINE_BYTES,
 };
 
 const CLAUDE_VALID_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
@@ -97,12 +98,74 @@ pub fn build_claude_process_signature(request: &AgentTurnRequest, env_hash: &str
     )
 }
 
+/// RAII guard for a `0600` temporary `--mcp-config` file passed to Claude Code CLI.
+///
+/// Automatically deletes the temporary file and its private `0700` parent directory when dropped.
+pub struct ClaudeMcpConfigFile {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+}
+
+impl ClaudeMcpConfigFile {
+    /// Writes `json` to a fresh temporary file with owner-only (`0600`) permissions on Unix.
+    pub fn write(json: &str) -> Result<Self, AgentError> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("ollie-claude-mcp-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir()?;
+        let path = dir.path().join("mcp-config.json");
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&path, json.as_bytes())?;
+        }
+        Ok(Self { _dir: dir, path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Writes resolved MCP servers into a temporary `0600` Claude `--mcp-config` JSON file.
+///
+/// Returns `Ok(None)` when no valid servers are present.
+pub fn write_claude_mcp_config_file(
+    servers: &[ResolvedMcpServer],
+) -> Result<Option<ClaudeMcpConfigFile>, AgentError> {
+    let Some(json) = build_claude_mcp_config_json(servers) else {
+        return Ok(None);
+    };
+    Ok(Some(ClaudeMcpConfigFile::write(&json)?))
+}
+
 /// Builds deterministic CLI arguments (excluding binary name) for Claude Code `stream-json`.
+///
+/// Pass `mcp_config_path` (from [`write_claude_mcp_config_file`]) rather than inline JSON so
+/// Keychain MCP secrets never appear on process `argv`.
 pub fn build_claude_spawn_args(
     manifest_command: &[String],
     native_session_id: Option<&str>,
     request: &AgentTurnRequest,
     bidirectional_stream: bool,
+    mcp_config_path: Option<&Path>,
 ) -> Vec<String> {
     let mut args: Vec<String> = if manifest_command.len() > 1 {
         manifest_command[1..].to_vec()
@@ -169,9 +232,9 @@ pub fn build_claude_spawn_args(
         args.push(dir);
     }
 
-    if let Some(mcp_config_json) = build_claude_mcp_config_json(request.effective_mcp_servers()) {
+    if let Some(path) = mcp_config_path {
         args.push("--mcp-config".to_string());
-        args.push(mcp_config_json);
+        args.push(path.to_string_lossy().into_owned());
     }
 
     args
@@ -368,9 +431,11 @@ struct WarmClaudeProcess {
     state: Arc<Mutex<WarmClaudeState>>,
     child: tokio::sync::Mutex<Child>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    mcp_config_file: Mutex<Option<ClaudeMcpConfigFile>>,
 }
 
 impl WarmClaudeProcess {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         binary: &str,
         args: &[String],
@@ -378,6 +443,7 @@ impl WarmClaudeProcess {
         env: &BTreeMap<String, String>,
         signature: String,
         session_id: Option<String>,
+        mcp_config_file: Option<ClaudeMcpConfigFile>,
     ) -> Result<Arc<Self>, AgentError> {
         let mut child = spawn_agent_process(binary, args, cwd, env)?;
         let stdin = child
@@ -407,8 +473,16 @@ impl WarmClaudeProcess {
 
         let stderr_clone = stderr_buf.clone();
         let stderr_handle = tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let mut reader = BufReader::new(stderr);
+            let mut line_buf = Vec::new();
+            while let Ok(Some(line)) = read_lossy_line_limited_inner(
+                &mut reader,
+                &mut line_buf,
+                MAX_CLI_STDERR_LINE_BYTES,
+                true,
+            )
+            .await
+            {
                 let mut buf = stderr_clone.lock();
                 if !buf.is_empty() {
                     buf.push('\n');
@@ -420,8 +494,11 @@ impl WarmClaudeProcess {
 
         let state_clone = state.clone();
         let reader_handle = tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let mut reader = BufReader::new(stdout);
+            let mut line_buf = Vec::new();
+            while let Ok(Some(line)) =
+                read_lossy_line_limited(&mut reader, &mut line_buf, MAX_CLI_LINE_BYTES).await
+            {
                 let turn_tx = state_clone.lock().active_turn_tx.clone();
                 if let Some(tx) = turn_tx {
                     let _ = tx.send(line).await;
@@ -439,6 +516,7 @@ impl WarmClaudeProcess {
             state,
             child: tokio::sync::Mutex::new(child),
             tasks: Mutex::new(vec![writer_handle, stderr_handle, reader_handle]),
+            mcp_config_file: Mutex::new(mcp_config_file),
         }))
     }
 
@@ -463,6 +541,7 @@ impl WarmClaudeProcess {
         }
         let mut child = self.child.lock().await;
         terminate_child(&mut child).await;
+        self.mcp_config_file.lock().take();
     }
 }
 
@@ -492,9 +571,9 @@ impl ClaudeWarmPool {
         key: &str,
         signature: &str,
         native_id: Option<&str>,
+        manifest_command: &[String],
         binary: &str,
-        args: &[String],
-        cwd: &Path,
+        request: &AgentTurnRequest,
         env: &BTreeMap<String, String>,
     ) -> Result<(Arc<WarmClaudeProcess>, Option<Arc<WarmClaudeProcess>>), AgentError> {
         let mut guard = self.procs.lock();
@@ -512,13 +591,22 @@ impl ClaudeWarmPool {
             }
         }
         let old = guard.remove(key);
+        let mcp_config_file = write_claude_mcp_config_file(request.effective_mcp_servers())?;
+        let args = build_claude_spawn_args(
+            manifest_command,
+            native_id,
+            request,
+            true,
+            mcp_config_file.as_ref().map(ClaudeMcpConfigFile::path),
+        );
         let fresh = WarmClaudeProcess::spawn(
             binary,
-            args,
-            cwd,
+            &args,
+            &request.workspace_root,
             env,
             signature.to_string(),
             native_id.map(str::to_string),
+            mcp_config_file,
         )?;
         guard.insert(key.to_string(), fresh.clone());
         Ok((fresh, old))
@@ -641,8 +729,11 @@ pub async fn probe_claude_models(
     }
 
     let read_fut = async {
-        let mut reader = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
+        let mut reader = BufReader::new(stdout);
+        let mut line_buf = Vec::new();
+        while let Ok(Some(line)) =
+            read_lossy_line_limited(&mut reader, &mut line_buf, MAX_CLI_LINE_BYTES).await
+        {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -765,16 +856,15 @@ pub async fn run_claude_turn(
         .native_session_id
         .as_deref()
         .filter(|s| !s.trim().is_empty());
-    let args = build_claude_spawn_args(&manifest.command, native_id, request, true);
     // A mode change or cleared session ID starts a fresh process so discarded
     // history or an old permission policy can never leak into the next turn.
     let (proc, old_proc) = pool.acquire(
         &pool_key,
         &signature,
         native_id,
+        &manifest.command,
         binary,
-        &args,
-        &request.workspace_root,
+        request,
         &env,
     )?;
     if let Some(old) = old_proc {
@@ -1256,7 +1346,8 @@ mod tests {
         ] {
             request.execution_mode = mode;
             assert!(signatures.insert(build_claude_process_signature(&request, "env")));
-            let args = build_claude_spawn_args(&manifest.command, Some("session"), &request, true);
+            let args =
+                build_claude_spawn_args(&manifest.command, Some("session"), &request, true, None);
             let arg = |flag: &str| {
                 args.windows(2)
                     .find(|p| p[0] == flag)
@@ -1289,7 +1380,7 @@ mod tests {
             "custom_handler",
         ]
         .map(String::from);
-        let args = build_claude_spawn_args(&command, None, &request, true);
+        let args = build_claude_spawn_args(&command, None, &request, true, None);
         assert_eq!(args.iter().filter(|a| *a == "--settings").count(), 1);
         assert_eq!(
             args.iter()

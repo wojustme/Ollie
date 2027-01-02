@@ -251,8 +251,9 @@ fn activate_os(st: &mut KeepAwakeInner) {
     if st.caffeinate_child.is_some() {
         return;
     }
+    let pid = std::process::id().to_string();
     match Command::new("caffeinate")
-        .arg("-i")
+        .args(["-i", "-w", &pid])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

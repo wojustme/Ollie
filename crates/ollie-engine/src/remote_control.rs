@@ -192,13 +192,6 @@ impl EngineEventHub {
         self.cursor.load(Ordering::SeqCst)
     }
 
-    /// Allocate a fresh strictly monotonic cursor for control-plane events synthesized
-    /// outside `EngineEvent` (e.g. `QueueUpdated`) so clients never drop them as duplicates.
-    pub fn allocate_cursor(&self) -> u64 {
-        let _guard = self.state.lock();
-        self.cursor.fetch_add(1, Ordering::SeqCst) + 1
-    }
-
     pub fn publish(&self, event: EngineEvent) -> u64 {
         let mut state = self.state.lock();
         let seq = self.cursor.fetch_add(1, Ordering::SeqCst) + 1;
@@ -207,8 +200,9 @@ impl EngineEventHub {
             state.ring.pop_front();
         }
         state.ring.push_back((seq, event.clone()));
-        drop(state);
-        // Non-blocking fan-out: slow receivers lag and trigger `resync_required`.
+        // Non-blocking fan-out while holding `state` so `self.tx` delivers events in
+        // strictly monotonic `seq` order across concurrent publishers; releasing early
+        // would allow cursor inversions that cause mobile clients to drop `ThreadUpdated`.
         let _ = self.tx.send((seq, event));
         seq
     }
@@ -442,8 +436,7 @@ impl OllieEngine {
         }
 
         let stored = self
-            .store
-            .list_pending_approvals(None)?
+            .list_pending_approvals_with_previews()?
             .into_iter()
             .find(|a| a.approval_id == approval_id)
             .ok_or_else(|| OllieError::InvalidInput("approval is already resolved or expired".into()))?;
@@ -1292,6 +1285,41 @@ mod tests {
     }
 
     #[test]
+    fn event_hub_concurrent_publish_delivers_strictly_monotonic_cursors() {
+        let hub = Arc::new(EngineEventHub::new());
+        let mut rx = hub.subscribe();
+        let threads = 4;
+        let per_thread = 100;
+        let mut handles = Vec::new();
+        for t in 0..threads {
+            let hub = Arc::clone(&hub);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..per_thread {
+                    hub.publish(EngineEvent::PowerChanged {
+                        on_battery: (t + i) % 2 == 0,
+                    });
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let mut prev = 0u64;
+        let mut count = 0usize;
+        while let Ok((seq, _)) = rx.try_recv() {
+            assert!(
+                seq > prev,
+                "broadcast stream must deliver strictly increasing cursors (prev={prev}, got={seq})"
+            );
+            prev = seq;
+            count += 1;
+        }
+        assert_eq!(count, threads * per_thread);
+        assert_eq!(prev, (threads * per_thread) as u64);
+    }
+
+    #[test]
     fn event_hub_overlays_live_streaming_turns_and_clears_on_finish() {
         use ollie_core::{ToolCallKind, ToolCallStatus};
         let hub = EngineEventHub::new();
@@ -1696,5 +1724,124 @@ mod tests {
             .unwrap();
         assert!(!cli_entry.input.allow_project_read);
         assert_eq!(cli_entry.input.project_read_version, None);
+    }
+
+    #[tokio::test]
+    async fn resolve_approval_from_remote_matches_in_memory_preview_hash_for_builtin_tools() {
+        let (tmp, engine) = test_engine();
+        let repo_dir = tmp.path().join("repo-builtin");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let project = engine
+            .store
+            .create_project(
+                CreateProjectInput {
+                    ssh: None,
+                    name: "BuiltinPreview".into(),
+                    repo_root_path: repo_dir.to_string_lossy().into_owned(),
+                    default_agent_id: Some(ollie_core::OLLIE_AGENT_ID.into()),
+                    default_model_id: Some("gpt-test".into()),
+                    default_reasoning_effort: None,
+                    default_inference_speed: None,
+                    default_execution_mode: Some(AgentExecutionMode::Supervised),
+                    max_execution_mode: None,
+                    worktree_policy: Some(ollie_core::WorktreePolicy::default()),
+                    system_prompt: None,
+                },
+                false,
+                None,
+            )
+            .unwrap();
+        let thread = engine
+            .store
+            .create_thread(CreateThreadInput {
+                project_id: Some(project.project_id.clone()),
+                title: Some("Builtin Approval".into()),
+                agent_id: Some(ollie_core::OLLIE_AGENT_ID.into()),
+                model_id: Some("gpt-test".into()),
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: Some(AgentExecutionMode::Supervised),
+            })
+            .unwrap();
+        engine
+            .store
+            .create_turn(&TurnRecord {
+                review_of_seq: None,
+                handoff_from_agent_id: None,
+                turn_id: "turn_builtin_preview".into(),
+                thread_id: thread.thread_id.clone(),
+                seq: 1,
+                agent_id: ollie_core::OLLIE_AGENT_ID.into(),
+                model_id: Some("gpt-test".into()),
+                requested_model_id: None,
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: AgentExecutionMode::Supervised,
+                prompt: "edit file".into(),
+                attachments: vec![],
+                steering_notes: vec![],
+                assistant_text: String::new(),
+                reasoning_text: String::new(),
+                tool_calls: vec![],
+                plan_items: vec![],
+                status: TurnStatus::Running,
+                error_message: None,
+                pre_snapshot_ref: None,
+                post_snapshot_ref: None,
+                footprint: None,
+                usage: None,
+                context_mode: ollie_core::ContextExecutionMode::ReplayFolded,
+                started_at: now_rfc3339(),
+                completed_at: None,
+            })
+            .unwrap();
+        let gate = EnginePermissionGate::builtin(Arc::clone(&engine), AgentExecutionMode::Supervised);
+        let prompt = ApprovalPrompt {
+            thread_id: thread.thread_id.clone(),
+            turn_id: "turn_builtin_preview".into(),
+            agent_id: ollie_core::OLLIE_AGENT_ID.into(),
+            tool_name: ollie_core::TOOL_EDIT_FILE.into(),
+            risk_level: ollie_core::RiskLevel::Medium,
+            target_summary: "src/main.rs".into(),
+            detail: serde_json::json!({
+                "ollieAction": "edit",
+                "path": "src/main.rs",
+                "diff": "@@ -1 +1 @@\n-old\n+new\n"
+            }),
+            options: vec![],
+        };
+
+        let pending_fut = gate.request_approval(prompt);
+        tokio::pin!(pending_fut);
+        tokio::select! {
+            biased;
+            _ = &mut pending_fut => panic!("builtin edit must wait for approval"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        // SQLite row has redacted detail, whereas live preview overlay has full diff.
+        let raw_db = engine.store.list_pending_approvals(None).unwrap();
+        assert_eq!(raw_db.len(), 1);
+        assert!(raw_db[0].detail.get("diff").is_none());
+
+        let with_previews = engine.list_pending_approvals_with_previews().unwrap();
+        assert_eq!(with_previews.len(), 1);
+        assert!(with_previews[0].detail.get("diff").is_some());
+        let expected_hash = approval_preview_hash(&with_previews[0]);
+        assert_ne!(expected_hash, approval_preview_hash(&raw_db[0]));
+
+        // Remote approval using the preview hash sent to mobile clients MUST succeed!
+        let resolved = engine
+            .resolve_approval_from_remote(
+                "mobile-1",
+                &with_previews[0].approval_id,
+                Some("turn_builtin_preview"),
+                Some(&expected_hash),
+                RemoteApprovalDecision::AllowOnce,
+                false,
+            )
+            .unwrap();
+        assert_eq!(resolved.status, ApprovalStatus::Allowed);
+        assert_eq!(pending_fut.await, ApprovalDecision::Allow);
     }
 }

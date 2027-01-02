@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::Child;
 use tokio::sync::{mpsc, OnceCell};
 
@@ -25,11 +25,11 @@ use crate::protocol::normalizer::{parse_json_object, ParsedProtocolEvent};
 use crate::protocol::{
     build_plan_mode_fallback_block, classify_risk_level, compute_env_hash, compute_mcp_signature,
     emit_event, evaluate_permission, evaluate_question, is_prototype_mcp_prompt,
-    is_rate_limit_message, ActivityWatchdog,
-    AgentError, AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest,
-    ApprovalPrompt, CancellationToken, PermissionGate, QuestionGate, QuestionPrompt,
-    ResolvedMcpServer, TurnAccumulator, TurnOutcomeStatus, DEFAULT_WARM_POOL_TTL,
-    OLLIE_CLIENT_VERSION,
+    is_rate_limit_message, read_lossy_line_limited, read_lossy_line_limited_inner,
+    ActivityWatchdog, AgentError, AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome,
+    AgentTurnRequest, ApprovalPrompt, CancellationToken, PermissionGate, QuestionGate,
+    QuestionPrompt, ResolvedMcpServer, TurnAccumulator, TurnOutcomeStatus, DEFAULT_WARM_POOL_TTL,
+    MAX_CLI_LINE_BYTES, MAX_CLI_STDERR_LINE_BYTES, OLLIE_CLIENT_VERSION,
 };
 
 /// Codex `codex app-server` execution mode parameters derived from Ollie's unified 4-tier mode.
@@ -331,25 +331,100 @@ fn sanitize_codex_mcp_id(raw: &str) -> String {
     }
 }
 
-/// Builds deterministic CLI arguments (excluding binary name) for `codex app-server`.
+fn is_valid_env_var_name(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn sanitize_env_key_fragment(raw: &str) -> String {
+    let out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if out.is_empty() {
+        "HDR".to_string()
+    } else {
+        out
+    }
+}
+
+/// Spawn arguments and child environment overrides for `codex app-server`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexSpawnConfig {
+    pub args: Vec<String>,
+    pub extra_env: BTreeMap<String, String>,
+}
+
+/// Builds deterministic CLI arguments (excluding binary name) and child environment injections
+/// for `codex app-server`, keeping MCP HTTP headers and stdio environment secrets off `argv`.
 ///
-/// Codex does not spawn MCP servers from `thread/start.config`; instead, MCP server
-/// overrides are passed via `-c mcp_servers.<safe_id>.*` TOML CLI flags on spawn.
-pub fn build_codex_spawn_args(
+/// - HTTP servers pass header values via uniquely named process environment variables referenced
+///   by `-c mcp_servers.<safe_id>.env_http_headers.<key>="<ENV_VAR>"`.
+/// - Stdio servers pass non-colliding valid environment variables via the child environment and
+///   `-c mcp_servers.<safe_id>.env_vars=["K1","K2",...]`, falling back to inline
+///   `-c mcp_servers.<safe_id>.env.<key>=...` only if two distinct stdio servers define the same
+///   env key with different values, if a key collides with a different value in `base_env`, or
+///   if the key is not a portable env var identifier.
+pub fn build_codex_spawn_config(
     manifest_command: &[String],
+    base_env: &BTreeMap<String, String>,
     mcp_servers: &[ResolvedMcpServer],
-) -> Vec<String> {
+) -> CodexSpawnConfig {
     let mut args: Vec<String> = if manifest_command.len() > 1 {
         manifest_command[1..].to_vec()
     } else {
         Vec::new()
     };
+    let mut extra_env = BTreeMap::new();
 
     if mcp_servers.is_empty() {
-        return args;
+        return CodexSpawnConfig { args, extra_env };
     }
 
+    // Detect stdio env key collisions across distinct stdio servers (case-insensitive to be safe
+    // across Windows & Unix) and against existing `base_env` entries with different values.
+    let mut stdio_key_values: HashMap<String, Option<&str>> = HashMap::new();
+    for srv in mcp_servers {
+        let is_http = srv
+            .url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|u| !u.is_empty());
+        if is_http || srv.command.trim().is_empty() {
+            continue;
+        }
+        for (k, v) in &srv.env {
+            let norm = k.to_ascii_uppercase();
+            stdio_key_values
+                .entry(norm)
+                .and_modify(|existing| {
+                    if *existing != Some(v.as_str()) {
+                        *existing = None;
+                    }
+                })
+                .or_insert(Some(v.as_str()));
+        }
+    }
+
+    let base_env_upper: HashMap<String, &str> = base_env
+        .iter()
+        .map(|(k, v)| (k.to_ascii_uppercase(), v.as_str()))
+        .collect();
+
     let mut used_ids: HashSet<String> = HashSet::new();
+    let mut hdr_idx = 0usize;
+
     for srv in mcp_servers {
         let url = srv.url.as_deref().map(str::trim).filter(|u| !u.is_empty());
         if url.is_none() && srv.command.trim().is_empty() {
@@ -375,10 +450,19 @@ pub fn build_codex_spawn_args(
                 } else {
                     encode_toml_basic_string(k)
                 };
+                let frag = sanitize_env_key_fragment(k);
+                let env_name = loop {
+                    let cand = format!("OLLIE_CODEX_MCP_HDR_{hdr_idx}_{frag}");
+                    hdr_idx += 1;
+                    if !base_env_upper.contains_key(&cand) && !extra_env.contains_key(&cand) {
+                        break cand;
+                    }
+                };
+                extra_env.insert(env_name.clone(), v.clone());
                 args.push("-c".to_string());
                 args.push(format!(
-                    "mcp_servers.{safe_id}.http_headers.{key_segment}={}",
-                    encode_toml_basic_string(v)
+                    "mcp_servers.{safe_id}.env_http_headers.{key_segment}={}",
+                    encode_toml_basic_string(&env_name)
                 ));
             }
             continue;
@@ -403,21 +487,50 @@ pub fn build_codex_spawn_args(
             ));
         }
 
+        let mut env_vars_list = Vec::new();
         for (k, v) in &srv.env {
-            let key_segment = if is_bare_toml_key(k) {
-                k.clone()
+            let norm = k.to_ascii_uppercase();
+            let unique_across_stdio = matches!(stdio_key_values.get(&norm), Some(Some(_)));
+            let conflicts_with_base = base_env_upper
+                .get(&norm)
+                .is_some_and(|existing| *existing != v.as_str());
+            if is_valid_env_var_name(k) && unique_across_stdio && !conflicts_with_base {
+                extra_env.insert(k.clone(), v.clone());
+                env_vars_list.push(encode_toml_basic_string(k));
             } else {
-                encode_toml_basic_string(k)
-            };
+                let key_segment = if is_bare_toml_key(k) {
+                    k.clone()
+                } else {
+                    encode_toml_basic_string(k)
+                };
+                args.push("-c".to_string());
+                args.push(format!(
+                    "mcp_servers.{safe_id}.env.{key_segment}={}",
+                    encode_toml_basic_string(v)
+                ));
+            }
+        }
+        if !env_vars_list.is_empty() {
             args.push("-c".to_string());
             args.push(format!(
-                "mcp_servers.{safe_id}.env.{key_segment}={}",
-                encode_toml_basic_string(v)
+                "mcp_servers.{safe_id}.env_vars=[{}]",
+                env_vars_list.join(",")
             ));
         }
     }
 
-    args
+    CodexSpawnConfig { args, extra_env }
+}
+
+/// Builds deterministic CLI arguments (excluding binary name) for `codex app-server`.
+///
+/// Codex does not spawn MCP servers from `thread/start.config`; instead, MCP server
+/// overrides are passed via `-c mcp_servers.<safe_id>.*` TOML CLI flags on spawn.
+pub fn build_codex_spawn_args(
+    manifest_command: &[String],
+    mcp_servers: &[ResolvedMcpServer],
+) -> Vec<String> {
+    build_codex_spawn_config(manifest_command, &BTreeMap::new(), mcp_servers).args
 }
 
 impl WarmCodexServer {
@@ -430,8 +543,10 @@ impl WarmCodexServer {
         let binary = manifest
             .binary()
             .ok_or_else(|| AgentError::Protocol("empty Codex command".to_string()))?;
-        let args = build_codex_spawn_args(&manifest.command, mcp_servers);
-        let mut child = spawn_agent_process(binary, &args, cwd, env)?;
+        let spawn_cfg = build_codex_spawn_config(&manifest.command, env, mcp_servers);
+        let mut merged_env = env.clone();
+        merged_env.extend(spawn_cfg.extra_env);
+        let mut child = spawn_agent_process(binary, &spawn_cfg.args, cwd, &merged_env)?;
         let stdin = child
             .stdin
             .take()
@@ -459,8 +574,16 @@ impl WarmCodexServer {
 
         let stderr_clone = stderr_buf.clone();
         let stderr_handle = tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let mut reader = BufReader::new(stderr);
+            let mut line_buf = Vec::new();
+            while let Ok(Some(line)) = read_lossy_line_limited_inner(
+                &mut reader,
+                &mut line_buf,
+                MAX_CLI_STDERR_LINE_BYTES,
+                true,
+            )
+            .await
+            {
                 let mut buf = stderr_clone.lock();
                 if !buf.is_empty() {
                     buf.push('\n');
@@ -480,8 +603,11 @@ impl WarmCodexServer {
         let state_clone = state.clone();
         let stderr_for_exit = stderr_buf.clone();
         let reader_handle = tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let mut reader = BufReader::new(stdout);
+            let mut line_buf = Vec::new();
+            while let Ok(Some(line)) =
+                read_lossy_line_limited(&mut reader, &mut line_buf, MAX_CLI_LINE_BYTES).await
+            {
                 let Ok(Value::Object(frame)) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };

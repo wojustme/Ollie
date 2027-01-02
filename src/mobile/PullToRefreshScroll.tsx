@@ -72,7 +72,22 @@ export const PullToRefreshScroll: React.FC<PullToRefreshScrollProps> = ({
       setDragging(false);
     };
 
+    const cancelPull = () => {
+      const wasPulling = lockedAxis === "pull" || pullHeightRef.current > 0;
+      resetGesture();
+      if (wasPulling && phaseRef.current !== "refreshing") {
+        pullHeightRef.current = 0;
+        setPullHeight(0);
+        phaseRef.current = "idle";
+        setPhase("idle");
+      }
+    };
+
     const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length > 1) {
+        cancelPull();
+        return;
+      }
       if (
         disabledRef.current ||
         phaseRef.current === "refreshing" ||
@@ -93,6 +108,10 @@ export const PullToRefreshScroll: React.FC<PullToRefreshScrollProps> = ({
     };
 
     const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length > 1) {
+        cancelPull();
+        return;
+      }
       if (!tracking || e.touches.length !== 1) return;
       if (phaseRef.current === "refreshing") {
         resetGesture();

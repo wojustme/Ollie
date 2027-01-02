@@ -151,14 +151,24 @@ pub fn is_builtin_mcp_server_id(id: &str) -> bool {
         || id.eq_ignore_ascii_case(BUILTIN_PROTOTYPE_MCP_ID)
 }
 
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix_bytes = prefix.as_bytes();
+    if s.len() >= prefix_bytes.len()
+        && s.is_char_boundary(prefix_bytes.len())
+        && s.as_bytes()[..prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes)
+    {
+        Some(&s[prefix_bytes.len()..])
+    } else {
+        None
+    }
+}
+
 /// Prefix a user-configured external MCP server ID with `ollie_mcp_` for external CLI injection
 /// (idempotent when the ID already begins with `ollie_mcp_`).
 pub fn format_external_mcp_server_id(raw_id: &str) -> String {
     let trimmed = raw_id.trim();
-    if trimmed.len() >= OLLIE_MCP_PREFIX.len()
-        && trimmed[..OLLIE_MCP_PREFIX.len()].eq_ignore_ascii_case(OLLIE_MCP_PREFIX)
-    {
-        format!("{OLLIE_MCP_PREFIX}{}", &trimmed[OLLIE_MCP_PREFIX.len()..])
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, OLLIE_MCP_PREFIX) {
+        format!("{OLLIE_MCP_PREFIX}{rest}")
     } else {
         format!("{OLLIE_MCP_PREFIX}{trimmed}")
     }
@@ -262,13 +272,7 @@ pub fn canonical_computer_tool_name(raw: &str) -> Option<&'static str> {
 
 fn strip_builtin_server_wrapper<'a>(raw: &'a str, server_id: &str) -> Option<&'a str> {
     let without_mcp = raw.strip_prefix("mcp__").unwrap_or(raw);
-    if without_mcp.len() <= server_id.len() {
-        return None;
-    }
-    let (head, rest) = without_mcp.split_at(server_id.len());
-    if !head.eq_ignore_ascii_case(server_id) {
-        return None;
-    }
+    let rest = strip_prefix_ignore_ascii_case(without_mcp, server_id)?;
     if let Some(after) = rest.strip_prefix("__") {
         return (!after.is_empty()).then_some(after);
     }
@@ -306,26 +310,23 @@ pub fn normalize_cli_ollie_tool_name(raw: &str) -> String {
     }
 
     let without_mcp = trimmed.strip_prefix("mcp__").unwrap_or(trimmed);
-    if without_mcp.len() > OLLIE_MCP_PREFIX.len()
-        && without_mcp[..OLLIE_MCP_PREFIX.len()].eq_ignore_ascii_case(OLLIE_MCP_PREFIX)
-    {
-        let canonical_head = format!(
-            "{OLLIE_MCP_PREFIX}{}",
-            &without_mcp[OLLIE_MCP_PREFIX.len()..]
-        );
-        if let Some((server, tool)) = canonical_head.split_once("__") {
-            if !tool.is_empty() {
-                return format!("{server}__{tool}");
-            }
-        }
-        for sep in ['.', ':', '/'] {
-            if let Some((server, tool)) = canonical_head.split_once(sep) {
+    if let Some(rest) = strip_prefix_ignore_ascii_case(without_mcp, OLLIE_MCP_PREFIX) {
+        if !rest.is_empty() {
+            let canonical_head = format!("{OLLIE_MCP_PREFIX}{rest}");
+            if let Some((server, tool)) = canonical_head.split_once("__") {
                 if !tool.is_empty() {
                     return format!("{server}__{tool}");
                 }
             }
+            for sep in ['.', ':', '/'] {
+                if let Some((server, tool)) = canonical_head.split_once(sep) {
+                    if !tool.is_empty() {
+                        return format!("{server}__{tool}");
+                    }
+                }
+            }
+            return canonical_head;
         }
-        return canonical_head;
     }
 
     raw.to_string()
@@ -436,5 +437,50 @@ mod tests {
             Some(TOOL_COMPUTER_CLICK)
         );
         assert_eq!(canonical_computer_tool_name("external.computer_click"), None);
+    }
+
+    #[test]
+    fn non_ascii_cjk_inputs_never_panic_on_utf8_boundaries() {
+        assert_eq!(
+            format_external_mcp_server_id("代码搜索工具"),
+            "ollie_mcp_代码搜索工具"
+        );
+        assert_eq!(
+            format_external_mcp_server_id("ollie_mcp_代码搜索工具"),
+            "ollie_mcp_代码搜索工具"
+        );
+        assert_eq!(
+            format_external_mcp_server_id("OLLIE_MCP_代码搜索工具"),
+            "ollie_mcp_代码搜索工具"
+        );
+        assert_eq!(
+            format_external_mcp_server_id("ollie_代码搜索工具"),
+            "ollie_mcp_ollie_代码搜索工具"
+        );
+
+        assert_eq!(normalize_cli_ollie_tool_name("代码搜索工具"), "代码搜索工具");
+        assert_eq!(
+            normalize_cli_ollie_tool_name("mcp__代码搜索工具__run"),
+            "mcp__代码搜索工具__run"
+        );
+        assert_eq!(
+            normalize_cli_ollie_tool_name("ollie_代码搜索工具"),
+            "ollie_代码搜索工具"
+        );
+        assert_eq!(
+            normalize_cli_ollie_tool_name("mcp__ollie_代码搜索工具__查询"),
+            "mcp__ollie_代码搜索工具__查询"
+        );
+        assert_eq!(
+            normalize_cli_ollie_tool_name("mcp__ollie_mcp_代码搜索工具__查询"),
+            "ollie_mcp_代码搜索工具__查询"
+        );
+        assert_eq!(
+            normalize_cli_ollie_tool_name("OLLIE_MCP_代码工具.搜索"),
+            "ollie_mcp_代码工具__搜索"
+        );
+        assert_eq!(canonical_computer_tool_name("代码搜索工具"), None);
+        assert_eq!(canonical_computer_tool_name("mcp__代码搜索工具__run"), None);
+        assert_eq!(canonical_computer_tool_name("ollie_代码搜索工具"), None);
     }
 }

@@ -13,7 +13,8 @@
 //! - Coordinates global emergency stop (releasing held inputs, revoking leases/waiters,
 //!   cancelling active computer-controlling turns, hiding HUD).
 
-use crate::{HostBridge, OllieEngine, BUILTIN_COMPUTER_MCP_ID};
+use crate::mcp::BridgeTokenFile;
+use crate::{EngineEventHub, HostBridge, OllieEngine, BUILTIN_COMPUTER_MCP_ID};
 use async_trait::async_trait;
 use ollie_agents::{CancellationToken, ResolvedMcpServer};
 use ollie_computer::{
@@ -212,6 +213,9 @@ struct LeaseHolder {
     target_window_title: Option<String>,
     latest_screenshot_path: Option<String>,
     in_flight_calls: usize,
+    /// Set when cancellation/emergency-stop arrives while an OS call is still executing,
+    /// deferring lease release until the final in-flight call's guard drops.
+    deferred_release: bool,
     /// Foreground PID captured before the first non-silent Native interaction in this turn.
     origin_pid: Option<u32>,
     /// Target PIDs focused/controlled during this turn, used to avoid yanking focus back if the
@@ -254,6 +258,7 @@ struct CoordinatorInner {
     cua: Arc<CuaDriver>,
     manager: Arc<ComputerManager>,
     bridge: Arc<dyn HostBridge>,
+    event_hub: Arc<EngineEventHub>,
     emergency_stop_shortcut: RwLock<String>,
     scopes: RwLock<HashMap<String, ThreadComputerScope>>,
     active_turns: Mutex<HashMap<String, ActiveTurn>>,
@@ -263,6 +268,10 @@ struct CoordinatorInner {
 }
 
 impl CoordinatorInner {
+    fn emit_engine_event(&self, event: EngineEvent) {
+        self.event_hub.publish(event.clone());
+        self.bridge.emit_event(&event);
+    }
     fn control_status(&self) -> ComputerControlStatus {
         let shortcut = self.emergency_stop_shortcut.read().clone();
         let state = self.lease_state.lock();
@@ -301,8 +310,7 @@ impl CoordinatorInner {
         };
         if should_emit {
             self.bridge.set_computer_hud(&status);
-            self.bridge
-                .emit_event(&EngineEvent::ComputerControlChanged { status });
+            self.emit_engine_event(EngineEvent::ComputerControlChanged { status });
         }
     }
 
@@ -344,7 +352,7 @@ impl CoordinatorInner {
             scopes.insert(thread_id.to_owned(), ThreadComputerScope::Paused);
         }
         self.release_paused_thread(thread_id);
-        self.bridge.emit_event(&EngineEvent::ThreadComputerScopeChanged {
+        self.emit_engine_event(EngineEvent::ThreadComputerScopeChanged {
             thread_id: thread_id.to_owned(),
             scope: ThreadComputerScope::Paused,
         });
@@ -499,7 +507,14 @@ impl CoordinatorInner {
                 .as_ref()
                 .is_some_and(|h| h.thread_id == thread_id && h.turn_id == turn_id)
             {
-                state.holder.take()
+                if state.holder.as_ref().is_some_and(|h| h.in_flight_calls > 0) {
+                    if let Some(h) = state.holder.as_mut() {
+                        h.deferred_release = true;
+                    }
+                    None
+                } else {
+                    state.holder.take()
+                }
             } else {
                 None
             };
@@ -528,18 +543,17 @@ impl CoordinatorInner {
 
     fn cancel_thread(&self, thread_id: &str) {
         self.cua.reset(thread_id);
-        let mut cancelled_any = false;
+        let mut cancelled_waiter = false;
         if let Some(turn) = self.active_turns.lock().get(thread_id).cloned() {
             turn.cancel_flag.cancel();
             turn.turn_cancel.cancel();
-            cancelled_any = true;
         }
         let released_holder = {
             let mut state = self.lease_state.lock();
             for w in &state.queue {
                 if w.thread_id == thread_id {
                     w.cancel_flag.cancel();
-                    cancelled_any = true;
+                    cancelled_waiter = true;
                 }
             }
             if state
@@ -547,7 +561,14 @@ impl CoordinatorInner {
                 .as_ref()
                 .is_some_and(|h| h.thread_id == thread_id)
             {
-                state.holder.take()
+                if state.holder.as_ref().is_some_and(|h| h.in_flight_calls > 0) {
+                    if let Some(h) = state.holder.as_mut() {
+                        h.deferred_release = true;
+                    }
+                    None
+                } else {
+                    state.holder.take()
+                }
             } else {
                 None
             }
@@ -559,7 +580,7 @@ impl CoordinatorInner {
             }
             self.maybe_restore_focus_for_holder(released_holder);
         }
-        if cancelled_any || was_released {
+        if cancelled_waiter || was_released {
             self.lease_notify.notify_waiters();
             self.publish_control_status(false);
         }
@@ -635,10 +656,11 @@ impl CoordinatorInner {
             {
                 holder.in_flight_calls = holder.in_flight_calls.saturating_sub(1);
                 if holder.in_flight_calls == 0
-                    && matches!(
-                        self.scopes.read().get(thread_id),
-                        Some(ThreadComputerScope::Paused)
-                    )
+                    && (holder.deferred_release
+                        || matches!(
+                            self.scopes.read().get(thread_id),
+                            Some(ThreadComputerScope::Paused)
+                        ))
                 {
                     (true, state.holder.take())
                 } else {
@@ -648,12 +670,12 @@ impl CoordinatorInner {
                 (false, None)
             }
         };
-        let released_due_to_pause = released_holder.is_some();
-        if released_due_to_pause {
+        let released_deferred = released_holder.is_some();
+        if released_deferred {
             if let Err(err) = self.manager.emergency_release_all() {
                 warn!(
                     error = %err,
-                    "failed to release desktop inputs after deferred pause release"
+                    "failed to release desktop inputs after deferred lease release"
                 );
             }
             self.maybe_restore_focus_for_holder(released_holder);
@@ -661,7 +683,7 @@ impl CoordinatorInner {
         if notify {
             self.lease_notify.notify_waiters();
         }
-        if released_due_to_pause {
+        if released_deferred {
             self.publish_control_status(false);
         }
     }
@@ -679,17 +701,29 @@ impl CoordinatorInner {
             }
         };
 
-        let released_holder = {
+        let (released_holder, had_waiters) = {
             let mut state = self.lease_state.lock();
-            let holder = state.holder.take();
-            if let Some(ref h) = holder {
-                push_unique(h.thread_id.clone());
-            }
+            let holder = match state.holder.as_mut() {
+                Some(h) if h.in_flight_calls > 0 => {
+                    push_unique(h.thread_id.clone());
+                    h.deferred_release = true;
+                    None
+                }
+                Some(_) => {
+                    let taken = state.holder.take();
+                    if let Some(ref h) = taken {
+                        push_unique(h.thread_id.clone());
+                    }
+                    taken
+                }
+                None => None,
+            };
+            let had_waiters = !state.queue.is_empty();
             while let Some(waiter) = state.queue.pop_front() {
                 waiter.cancel_flag.cancel();
                 push_unique(waiter.thread_id);
             }
-            holder
+            (holder, had_waiters)
         };
         self.maybe_restore_focus_for_holder(released_holder);
 
@@ -703,7 +737,9 @@ impl CoordinatorInner {
             }
         }
 
-        self.lease_notify.notify_waiters();
+        if had_waiters || self.lease_state.lock().holder.is_none() {
+            self.lease_notify.notify_waiters();
+        }
         self.publish_control_status(true);
         stopped
     }
@@ -875,7 +911,10 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
         let fast_acquired = {
             let mut state = self.inner.lock_lease_for_scope(&turn.thread_id, &initial_scope)?;
             if let Some(holder) = state.holder.as_mut() {
-                if holder.thread_id == turn.thread_id && holder.turn_id == turn.turn_id {
+                if holder.thread_id == turn.thread_id
+                    && holder.turn_id == turn.turn_id
+                    && !holder.deferred_release
+                {
                     if holder.in_flight_calls == 0 {
                         holder.in_flight_calls = 1;
                         Some(false)
@@ -894,6 +933,7 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
                     target_window_title: None,
                     latest_screenshot_path: None,
                     in_flight_calls: 1,
+                    deferred_release: false,
                     origin_pid: None,
                     controlled_pids: Vec::new(),
                 });
@@ -947,7 +987,10 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
                     None => {
                         // Waiting for our own turn's previous in-flight call to complete.
                         if let Some(holder) = state.holder.as_mut() {
-                            if holder.thread_id == turn.thread_id && holder.turn_id == turn.turn_id {
+                            if holder.thread_id == turn.thread_id
+                                && holder.turn_id == turn.turn_id
+                                && !holder.deferred_release
+                            {
                                 if holder.in_flight_calls == 0 {
                                     holder.in_flight_calls = 1;
                                     Some(false)
@@ -974,6 +1017,7 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
                                 target_window_title: None,
                                 latest_screenshot_path: None,
                                 in_flight_calls: 1,
+                                deferred_release: false,
                                 origin_pid: None,
                                 controlled_pids: Vec::new(),
                             });
@@ -1003,6 +1047,7 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
                                 target_window_title: None,
                                 latest_screenshot_path: None,
                                 in_flight_calls: 1,
+                                deferred_release: false,
                                 origin_pid: None,
                                 controlled_pids: Vec::new(),
                             });
@@ -1061,7 +1106,7 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
 /// per-thread scopes, active turn registry, and the turn-level FIFO exclusive lease queue.
 pub(crate) struct ComputerCoordinator {
     inner: Arc<CoordinatorInner>,
-    bridges: Mutex<HashMap<AgentExecutionMode, ComputerBridge>>,
+    bridges: Mutex<HashMap<AgentExecutionMode, (ComputerBridge, BridgeTokenFile)>>,
 }
 
 impl ComputerCoordinator {
@@ -1069,10 +1114,17 @@ impl ComputerCoordinator {
         paths: &OlliePaths,
         settings: &ComputerUseSettings,
         bridge: Arc<dyn HostBridge>,
+        event_hub: Arc<EngineEventHub>,
     ) -> Self {
         let config = computer_config_from_settings(paths, settings);
         let manager = Arc::new(ComputerManager::new(config));
-        Self::from_manager(manager, settings, bridge, Duration::from_millis(HUD_HIDE_SETTLE_MS))
+        Self::from_manager(
+            manager,
+            settings,
+            bridge,
+            event_hub,
+            Duration::from_millis(HUD_HIDE_SETTLE_MS),
+        )
     }
 
     #[cfg(test)]
@@ -1080,18 +1132,20 @@ impl ComputerCoordinator {
         paths: &OlliePaths,
         settings: &ComputerUseSettings,
         bridge: Arc<dyn HostBridge>,
+        event_hub: Arc<EngineEventHub>,
         backend: Arc<dyn PlatformBackend>,
         hud_settle: Duration,
     ) -> Self {
         let config = computer_config_from_settings(paths, settings);
         let manager = Arc::new(ComputerManager::with_backend(config, backend));
-        Self::from_manager(manager, settings, bridge, hud_settle)
+        Self::from_manager(manager, settings, bridge, event_hub, hud_settle)
     }
 
     fn from_manager(
         manager: Arc<ComputerManager>,
         settings: &ComputerUseSettings,
         bridge: Arc<dyn HostBridge>,
+        event_hub: Arc<EngineEventHub>,
         hud_settle: Duration,
     ) -> Self {
         let hook = Arc::new(EngineHudHook::new(Arc::clone(&bridge), hud_settle));
@@ -1107,6 +1161,7 @@ impl ComputerCoordinator {
             cua: Arc::new(CuaDriver::default()),
             manager,
             bridge,
+            event_hub,
             emergency_stop_shortcut: RwLock::new(settings.emergency_stop_shortcut.clone()),
             scopes: RwLock::new(HashMap::new()),
             active_turns: Mutex::new(HashMap::new()),
@@ -1170,7 +1225,7 @@ impl ComputerCoordinator {
         };
 
         let mut bridges = self.bridges.lock();
-        let bridge = match bridges.entry(mode) {
+        let (bridge, token_file) = match bridges.entry(mode) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let inner = Arc::clone(&self.inner);
@@ -1183,7 +1238,13 @@ impl ComputerCoordinator {
                     ComputerToolSuite::with_provider(Arc::clone(&inner.manager), provider)
                         .with_driver(inner.cua.clone())
                 }) {
-                    Ok(b) => entry.insert(b),
+                    Ok(b) => match BridgeTokenFile::create("ollie-comp-tok-", b.session_token()) {
+                        Ok(file) => entry.insert((b, file)),
+                        Err(error) => {
+                            warn!(%error, mode = mode.as_str(), "Could not create Computer-Use bridge token file");
+                            return;
+                        }
+                    },
                     Err(error) => {
                         warn!(%error, mode = mode.as_str(), "Could not start Computer-Use MCP bridge");
                         return;
@@ -1193,8 +1254,10 @@ impl ComputerCoordinator {
         };
 
         let mut env = BTreeMap::new();
-        let (env_k, env_v) = bridge.relay_env();
-        env.insert(env_k, env_v);
+        env.insert(
+            ollie_mcp::COMPUTER_BRIDGE_TOKEN_FILE_ENV.to_string(),
+            token_file.path_str(),
+        );
 
         servers.retain(|s| !s.id.eq_ignore_ascii_case(BUILTIN_COMPUTER_MCP_ID));
         servers.push(ResolvedMcpServer {
@@ -1660,6 +1723,7 @@ mod tests {
             &paths,
             &settings,
             bridge.clone(),
+            Arc::new(EngineEventHub::new()),
             backend.clone(),
             Duration::from_millis(0),
         ));
@@ -1800,7 +1864,18 @@ mod tests {
         assert_eq!(servers_initial[0].args[1], "--computer-bridge");
         assert!(servers_initial[0]
             .env
+            .contains_key(ollie_mcp::COMPUTER_BRIDGE_TOKEN_FILE_ENV));
+        assert!(!servers_initial[0]
+            .env
             .contains_key(ollie_mcp::COMPUTER_BRIDGE_SESSION_ENV));
+        let tok_path = PathBuf::from(&servers_initial[0].env[ollie_mcp::COMPUTER_BRIDGE_TOKEN_FILE_ENV]);
+        assert!(tok_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&tok_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let sig_initial = compute_mcp_signature(&servers_initial);
 
         // Switch thread scope across all variants -> MCP server & signature MUST NOT change!
@@ -2524,5 +2599,94 @@ mod tests {
         .await
         .expect("expected turn-end focus restoration back to origin pid 200");
         assert_eq!(backend.frontmost_pid(), Some(200));
+    }
+
+    #[tokio::test]
+    async fn cancel_thread_defers_lease_release_until_in_flight_call_completes_and_publishes_to_hub() {
+        let tmp = TempDir::new().unwrap();
+        let paths = OlliePaths::new(tmp.path());
+        paths.ensure_dirs().unwrap();
+        let backend = Arc::new(MockPlatformBackend::with_state(MockPlatformState {
+            windows: vec![sample_window(10, "Safari", "Ollie Docs")],
+            ..Default::default()
+        }));
+        let bridge = RecordingBridge::new();
+        let event_hub = Arc::new(EngineEventHub::new());
+        let mut hub_rx = event_hub.subscribe();
+        let settings = ComputerUseSettings {
+            enabled: true,
+            ..ComputerUseSettings::default()
+        };
+        let coord = Arc::new(ComputerCoordinator::with_backend(
+            &paths,
+            &settings,
+            bridge.clone(),
+            Arc::clone(&event_hub),
+            backend,
+            Duration::from_millis(0),
+        ));
+        coord.set_thread_scope("thr_a", ThreadComputerScope::FullDesktop);
+        coord.set_thread_scope("thr_b", ThreadComputerScope::FullDesktop);
+
+        let cwd_a = tmp.path().join("ws_a");
+        let cwd_b = tmp.path().join("ws_b");
+        std::fs::create_dir_all(&cwd_a).unwrap();
+        std::fs::create_dir_all(&cwd_b).unwrap();
+
+        let _turn_a = coord.register_active_turn("thr_a", "turn_a", &cwd_a, CancellationToken::new());
+        let _turn_b = coord.register_active_turn("thr_b", "turn_b", &cwd_b, CancellationToken::new());
+
+        let provider_a = CoordinatorLeaseProvider {
+            inner: Arc::clone(&coord.inner),
+            cwd: Some(cwd_a),
+            builtin: None,
+        };
+        let provider_b = CoordinatorLeaseProvider {
+            inner: Arc::clone(&coord.inner),
+            cwd: Some(cwd_b),
+            builtin: None,
+        };
+
+        // Thread A holds the lease with an in-flight interactive call.
+        let (_ctx_a, call_guard_a) = provider_a.acquire_interactive("click").await.unwrap();
+        // Verify EventHub received ComputerControlChanged(active = true) (M11)
+        let (_, ev) = hub_rx.try_recv().expect("ComputerControlChanged in hub");
+        assert!(matches!(ev, EngineEvent::ComputerControlChanged { status } if status.active));
+
+        // Thread B queues behind Thread A.
+        let task_b = tokio::spawn(async move { provider_b.acquire_interactive("click").await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while coord.get_control_status().queued_count < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Cancel Thread A while its OS call is STILL in flight (M12):
+        // holder MUST NOT be cleared and Thread B MUST NOT acquire until `call_guard_a` drops!
+        coord.cancel_thread("thr_a");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !task_b.is_finished(),
+            "Thread B must not acquire lease while Thread A still has an in-flight OS call"
+        );
+        assert_eq!(
+            coord.get_control_status().thread_id.as_deref(),
+            Some("thr_a")
+        );
+
+        // Once Thread A's in-flight call drops its guard, deferred release hands the lease to Thread B.
+        drop(call_guard_a);
+        let (_ctx_b, call_guard_b) = tokio::time::timeout(Duration::from_secs(2), task_b)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            coord.get_control_status().thread_id.as_deref(),
+            Some("thr_b")
+        );
+        drop(call_guard_b);
     }
 }

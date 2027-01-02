@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, RefreshCw, WifiOff } from "lucide-react";
+import { AlertCircle, Loader2, RefreshCw, WifiOff } from "lucide-react";
 import type {
   AgentDoctorItem,
   AgentExecutionMode,
@@ -24,8 +24,17 @@ import {
   isProjectInteractive,
   mergeFetchedTurns,
   mergeOlderTurnsPage,
+  mergeQueueState,
+  MOBILE_MAX_INACTIVE_DIFF_THREADS,
+  MOBILE_MAX_INACTIVE_TURNS_THREADS,
   mobileDraftKey,
+  pruneThreadCacheLru,
   readMobileThemePreference,
+  rollbackQueueState,
+  shouldRetryPinEndpointOnError,
+  shouldShowPairingScreen,
+  touchLruThread,
+  validateMobileImageUpload,
   type MobileConnectionState,
   type MobileThemePreference,
   type RemoteApprovalDecision,
@@ -35,6 +44,7 @@ import {
   type ThreadQueueState,
   type TurnsByThread,
 } from "./model.ts";
+import { extractOlliePairingUri } from "./qrDecoder.ts";
 import { clampExecutionMode } from "../utils/agents.ts";
 import {
   connectPinnedHost,
@@ -109,9 +119,15 @@ export const MobileApp: React.FC = () => {
   const [discovering, setDiscovering] = useState(false);
   const [pairingBusy, setPairingBusy] = useState(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
-  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [qrModalConfig, setQrModalConfig] = useState<{
+    open: boolean;
+    skipNativeScan: boolean;
+    initialMode?: "permission_denied" | "fallback_only" | "web_camera";
+    initialError?: string | null;
+  }>({ open: false, skipNativeScan: false });
 
   const [snapshot, setSnapshot] = useState<RemoteBootstrapSnapshot | null>(null);
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [turnsByThread, setTurnsByThread] = useState<TurnsByThread>({});
   const [loadingTurnsByThread, setLoadingTurnsByThread] = useState<Record<string, boolean>>({});
   const [hasOlderByThread, setHasOlderByThread] = useState<Record<string, boolean>>({});
@@ -138,7 +154,7 @@ export const MobileApp: React.FC = () => {
   const [draftThreads, setDraftThreads] = useState<Record<string, ThreadRecord>>({});
   const [hostSheetOpen, setHostSheetOpen] = useState(false);
   const [inboxOpen, setInboxOpen] = useState(false);
-  const [menuThread, setMenuThread] = useState<ThreadRecord | null>(null);
+  const [menuThreadId, setMenuThreadId] = useState<string | null>(null);
   const [metaBusy, setMetaBusy] = useState(false);
   const [resyncing, setResyncing] = useState(false);
   const [steeringRequestByThread, setSteeringRequestByThread] = useState<Record<string, string>>({});
@@ -153,11 +169,15 @@ export const MobileApp: React.FC = () => {
 
   const snapshotRef = useRef<RemoteBootstrapSnapshot | null>(null);
   const connRef = useRef<MobileConnectionState>(conn);
+  const pinnedHostRef = useRef<StoredPinnedHost | null>(pinnedHost);
   const cursorRef = useRef<number>(0);
   const routeRef = useRef<MobileRoute>(route);
   const diffStateRef = useRef<Record<string, ThreadDiffState>>({});
   const inFlightDiffRef = useRef<Map<string, Promise<void>>>(new Map());
+  const inFlightTurnsRef = useRef<Map<string, Promise<void>>>(new Map());
   const diffSeqRef = useRef<Record<string, number>>({});
+  const turnsLruRef = useRef<string[]>([]);
+  const diffLruRef = useRef<string[]>([]);
   const deltaBufferRef = useRef<StreamingDeltaBuffer | null>(null);
   const bootstrapPromiseRef = useRef<Promise<boolean> | null>(null);
   const mountedAtRef = useRef<number>(Date.now());
@@ -166,6 +186,10 @@ export const MobileApp: React.FC = () => {
   useEffect(() => {
     connRef.current = conn;
   }, [conn]);
+
+  useEffect(() => {
+    pinnedHostRef.current = pinnedHost;
+  }, [pinnedHost]);
 
   useEffect(() => {
     snapshotRef.current = snapshot;
@@ -179,6 +203,42 @@ export const MobileApp: React.FC = () => {
   useEffect(() => {
     diffStateRef.current = diffStateByThread;
   }, [diffStateByThread]);
+
+  const resetHostWorkspaceState = useCallback(() => {
+    deltaBufferRef.current?.clear();
+    snapshotRef.current = null;
+    cursorRef.current = 0;
+    bootstrapPromiseRef.current = null;
+    inFlightTurnsRef.current.clear();
+    inFlightDiffRef.current.clear();
+    diffSeqRef.current = {};
+    diffStateRef.current = {};
+    turnsLruRef.current = [];
+    diffLruRef.current = [];
+    routeRef.current = { screen: "home" };
+
+    setSnapshot(null);
+    setBootstrapError(null);
+    setResyncing(false);
+    setTurnsByThread({});
+    setLoadingTurnsByThread({});
+    setHasOlderByThread({});
+    setDiffByThread({});
+    setDiffStateByThread({});
+    setPrototypesByThread({});
+    setArchivedThreads([]);
+    setArchivedLoading(false);
+    setDraftThreads({});
+    setDoctorItems([]);
+    setDiscoveredModels({});
+    setModelsLiveByAgent({});
+    setSteeringRequestByThread({});
+    setReorderingByThread({});
+    setMenuThreadId(null);
+    setHostSheetOpen(false);
+    setInboxOpen(false);
+    setRoute({ screen: "home" });
+  }, []);
 
   // Theme application + system preference listener
   useEffect(() => {
@@ -196,35 +256,83 @@ export const MobileApp: React.FC = () => {
     toastTimerRef.current = window.setTimeout(() => setToast(null), isError ? 4000 : 2400);
   }, []);
 
-  const upsertQueueState = useCallback((q: ThreadQueueState) => {
-    setSnapshot((prev) =>
-      prev
-        ? {
-            ...prev,
-            queues: [...prev.queues.filter((x) => x.threadId !== q.threadId), q],
-          }
-        : prev
-    );
-  }, []);
+  const upsertQueueState = useCallback(
+    (q: ThreadQueueState, opts?: { force?: boolean }) => {
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const nextQueues = mergeQueueState(prev.queues, q, opts);
+        return nextQueues === prev.queues ? prev : { ...prev, queues: nextQueues };
+      });
+    },
+    []
+  );
 
   const loadThreadTurns = useCallback(
     async (threadId: string, beforeSeq?: number | null) => {
-      setLoadingTurnsByThread((prev) => ({ ...prev, [threadId]: true }));
-      try {
-        const fetched = await remoteApi.turnsPage(threadId, beforeSeq ?? null, 30);
-        setTurnsByThread((prev) => {
-          const existing = prev[threadId] ?? [];
-          const merged = beforeSeq
-            ? mergeOlderTurnsPage(existing, fetched)
-            : mergeFetchedTurns(existing, fetched);
-          return { ...prev, [threadId]: merged };
-        });
-        setHasOlderByThread((prev) => ({ ...prev, [threadId]: fetched.length >= 30 }));
-      } catch (err) {
-        notify(formatMobileError(err), true);
-      } finally {
-        setLoadingTurnsByThread((prev) => ({ ...prev, [threadId]: false }));
+      const isInitialPage = beforeSeq == null;
+      if (isInitialPage) {
+        const existingFlight = inFlightTurnsRef.current.get(threadId);
+        if (existingFlight) return existingFlight;
       }
+
+      const task = (async () => {
+        setLoadingTurnsByThread((prev) => ({ ...prev, [threadId]: true }));
+        try {
+          const fetched = await remoteApi.turnsPage(threadId, beforeSeq ?? null, 30);
+          const touchedOrder = touchLruThread(turnsLruRef.current, threadId);
+          const activeTid = routeRef.current.screen === "thread" ? routeRef.current.threadId : null;
+          const inactiveIds = touchedOrder.filter((id) => id !== activeTid);
+          const evictedIds =
+            inactiveIds.length > MOBILE_MAX_INACTIVE_TURNS_THREADS
+              ? inactiveIds.slice(0, inactiveIds.length - MOBILE_MAX_INACTIVE_TURNS_THREADS)
+              : [];
+          const evictedSet = new Set(evictedIds);
+          const nextOrder =
+            evictedIds.length > 0
+              ? touchedOrder.filter((id) => !evictedSet.has(id))
+              : touchedOrder;
+          turnsLruRef.current = nextOrder;
+
+          setTurnsByThread((prev) => {
+            const existing = prev[threadId] ?? [];
+            const merged = beforeSeq
+              ? mergeOlderTurnsPage(existing, fetched)
+              : mergeFetchedTurns(existing, fetched);
+            const withUpdated = { ...prev, [threadId]: merged };
+            return pruneThreadCacheLru(
+              withUpdated,
+              nextOrder,
+              activeTid,
+              MOBILE_MAX_INACTIVE_TURNS_THREADS
+            ).cache;
+          });
+
+          setHasOlderByThread((prev) => {
+            const next = { ...prev, [threadId]: fetched.length >= 30 };
+            for (const id of evictedIds) delete next[id];
+            return next;
+          });
+          if (evictedIds.length > 0) {
+            setLoadingTurnsByThread((prev) => {
+              const next = { ...prev };
+              for (const id of evictedIds) delete next[id];
+              return next;
+            });
+          }
+        } catch (err) {
+          notify(formatMobileError(err), true);
+        } finally {
+          setLoadingTurnsByThread((prev) => ({ ...prev, [threadId]: false }));
+          if (isInitialPage) {
+            inFlightTurnsRef.current.delete(threadId);
+          }
+        }
+      })();
+
+      if (isInitialPage) {
+        inFlightTurnsRef.current.set(threadId, task);
+      }
+      return task;
     },
     [notify]
   );
@@ -294,13 +402,40 @@ export const MobileApp: React.FC = () => {
         try {
           const res = await remoteApi.workspaceDiff(threadId);
           if (diffSeqRef.current[threadId] !== seq) return;
-          setDiffByThread((prev) => ({ ...prev, [threadId]: res.diff }));
+          const touchedOrder = touchLruThread(diffLruRef.current, threadId);
+          const activeTid = routeRef.current.screen === "thread" ? routeRef.current.threadId : null;
+          const inactiveIds = touchedOrder.filter((id) => id !== activeTid);
+          const evictedDiffIds =
+            inactiveIds.length > MOBILE_MAX_INACTIVE_DIFF_THREADS
+              ? inactiveIds.slice(0, inactiveIds.length - MOBILE_MAX_INACTIVE_DIFF_THREADS)
+              : [];
+          const evictedDiffSet = new Set(evictedDiffIds);
+          const nextOrder =
+            evictedDiffIds.length > 0
+              ? touchedOrder.filter((id) => !evictedDiffSet.has(id))
+              : touchedOrder;
+          diffLruRef.current = nextOrder;
+
+          setDiffByThread((prev) => {
+            const withUpdated = { ...prev, [threadId]: res.diff };
+            return pruneThreadCacheLru(
+              withUpdated,
+              nextOrder,
+              activeTid,
+              MOBILE_MAX_INACTIVE_DIFF_THREADS
+            ).cache;
+          });
           patchThreadDiffState(threadId, () => ({
             status: "loaded",
             loading: false,
             error: null,
             stale: false,
           }));
+          for (const id of evictedDiffIds) {
+            if (!inFlightDiffRef.current.has(id)) {
+              patchThreadDiffState(id, () => null);
+            }
+          }
         } catch (err) {
           if (diffSeqRef.current[threadId] !== seq) return;
           const msg = formatMobileError(err);
@@ -363,21 +498,25 @@ export const MobileApp: React.FC = () => {
   const performBootstrap = useCallback((): Promise<boolean> => {
     if (bootstrapPromiseRef.current) return bootstrapPromiseRef.current;
     const task = (async () => {
+      const hadReadyWorkspace = Boolean(snapshotRef.current && connRef.current.controlReady);
       setResyncing(true);
+      setBootstrapError(null);
       try {
         const snap = await remoteApi.bootstrap();
         snapshotRef.current = snap;
         cursorRef.current = snap.cursor;
         setSnapshot(snap);
-        setConn((prev) => ({
-          ...prev,
-          phase: prev.linkReady ? "ready" : prev.phase,
+        const nextConn: MobileConnectionState = {
+          ...connRef.current,
+          phase: connRef.current.linkReady ? "ready" : connRef.current.phase,
           controlReady: true,
           host: snap.host,
           deviceId: snap.device.deviceId,
           serverEpoch: snap.serverEpoch,
           lastCursor: snap.cursor,
-        }));
+        };
+        connRef.current = nextConn;
+        setConn(nextConn);
         // Mark any previously cached diffs stale after a full resync/reconnect
         const cachedDiffEntries = Object.entries(diffStateRef.current);
         if (cachedDiffEntries.length > 0) {
@@ -388,9 +527,14 @@ export const MobileApp: React.FC = () => {
           diffStateRef.current = nextDiffStates;
           setDiffStateByThread(nextDiffStates);
         }
-        // Reload active thread turns if currently inside a persisted thread
+        // Reload active thread turns only if we were already controlReady (manual resync / epoch drift);
+        // initial connect and reconnect (`controlReady: false -> true`) are handled once by the thread effect.
         const curRoute = routeRef.current;
-        if (curRoute.screen === "thread" && !isMobileDraftThreadId(curRoute.threadId)) {
+        if (
+          hadReadyWorkspace &&
+          curRoute.screen === "thread" &&
+          !isMobileDraftThreadId(curRoute.threadId)
+        ) {
           void loadThreadTurns(curRoute.threadId);
           void loadThreadPrototypes(curRoute.threadId);
         }
@@ -398,7 +542,9 @@ export const MobileApp: React.FC = () => {
         void syncAgentsCatalog();
         return true;
       } catch (err) {
-        notify(formatMobileError(err), true);
+        const msg = formatMobileError(err);
+        setBootstrapError(msg);
+        notify(msg, true);
         return false;
       } finally {
         bootstrapPromiseRef.current = null;
@@ -445,6 +591,23 @@ export const MobileApp: React.FC = () => {
   // Handle sequenced control events from Desktop over Noise IK WS
   const handleControlEvent = useCallback(
     (ev: SequencedControlEvent) => {
+      if (ev.payload.type === "device_revoked") {
+        savePinnedHost(null);
+        pinnedHostRef.current = null;
+        setPinnedHost(null);
+        resetHostWorkspaceState();
+        const revokedConn: MobileConnectionState = {
+          ...connRef.current,
+          phase: "revoked",
+          linkReady: false,
+          controlReady: false,
+          sasCode: null,
+        };
+        connRef.current = revokedConn;
+        setConn(revokedConn);
+        return;
+      }
+
       const currentSnap = snapshotRef.current;
       if (!currentSnap) return;
 
@@ -485,8 +648,11 @@ export const MobileApp: React.FC = () => {
 
       if (ev.payload.type === "thread_deleted") {
         const deletedId = ev.payload.thread_id;
+        inFlightTurnsRef.current.delete(deletedId);
         inFlightDiffRef.current.delete(deletedId);
         delete diffSeqRef.current[deletedId];
+        turnsLruRef.current = turnsLruRef.current.filter((id) => id !== deletedId);
+        diffLruRef.current = diffLruRef.current.filter((id) => id !== deletedId);
         setArchivedThreads((prev) => prev.filter((t) => t.threadId !== deletedId));
         setDiffByThread((prev) => {
           if (!(deletedId in prev)) return prev;
@@ -513,7 +679,7 @@ export const MobileApp: React.FC = () => {
           delete next[deletedId];
           return next;
         });
-        setMenuThread((prev) => (prev?.threadId === deletedId ? null : prev));
+        setMenuThreadId((prev) => (prev === deletedId ? null : prev));
         setRoute((prev) =>
           prev.screen === "thread" && prev.threadId === deletedId ? prev.returnTo : prev
         );
@@ -532,43 +698,77 @@ export const MobileApp: React.FC = () => {
       }
 
       if (doesEventMutateSnapshot(ev)) {
-        setSnapshot((prev) => {
-          if (!prev) return prev;
-          const res = applyControlEvent(prev, ev);
-          if (res.revokedReason) {
-            savePinnedHost(null);
-            setPinnedHost(null);
-            setConn((c) => ({ ...c, phase: "revoked", linkReady: false, controlReady: false }));
-          } else if (res.needsResync) {
-            void performBootstrap();
-          }
-          return res.snapshot;
-        });
+        const needsResync =
+          ev.payload.type === "scope_changed" && ev.payload.resync_required;
+        setSnapshot((prev) => (prev ? applyControlEvent(prev, ev).snapshot : prev));
+        if (needsResync) {
+          void performBootstrap();
+        }
       }
     },
-    [performBootstrap, refreshDiffForThread, patchThreadDiffState]
+    [performBootstrap, refreshDiffForThread, patchThreadDiffState, resetHostWorkspaceState]
   );
 
   const handleStateUpdate = useCallback(
     (incoming: MobileConnectionState) => {
-      setConn((prev) => {
-        const merged = mergeConnectionState(prev, incoming);
-        if (merged.host && merged.activeEndpoint && merged.phase !== "unpaired" && merged.phase !== "revoked") {
+      const prevConn = connRef.current;
+      const merged = mergeConnectionState(prevConn, incoming);
+      connRef.current = merged;
+      if (merged !== prevConn) {
+        setConn(merged);
+      }
+
+      if (merged.phase === "revoked") {
+        savePinnedHost(null);
+        pinnedHostRef.current = null;
+        setPinnedHost(null);
+        resetHostWorkspaceState();
+        return;
+      }
+
+      if (merged.phase === "pairing_pending") {
+        if (snapshotRef.current) {
+          resetHostWorkspaceState();
+        }
+        return;
+      }
+
+      if (
+        merged.host &&
+        snapshotRef.current &&
+        snapshotRef.current.host.hostPubkeyB64 !== merged.host.hostPubkeyB64
+      ) {
+        resetHostWorkspaceState();
+      }
+
+      if (
+        merged.linkReady &&
+        (merged.connectionGeneration !== prevConn.connectionGeneration || !prevConn.linkReady)
+      ) {
+        setBootstrapError(null);
+      }
+
+      if (merged.host && merged.activeEndpoint && merged.phase !== "unpaired") {
+        const curPinned = pinnedHostRef.current;
+        const unchanged =
+          curPinned !== null &&
+          curPinned.host.hostPubkeyB64 === merged.host.hostPubkeyB64 &&
+          curPinned.host.displayName === merged.host.displayName &&
+          curPinned.host.fingerprint === merged.host.fingerprint &&
+          curPinned.endpoints.length === 1 &&
+          curPinned.endpoints[0] === merged.activeEndpoint;
+        if (!unchanged) {
           const nextPinned: StoredPinnedHost = {
             host: merged.host,
             endpoints: [merged.activeEndpoint],
           };
+          pinnedHostRef.current = nextPinned;
           savePinnedHost(nextPinned);
           setPinnedHost(nextPinned);
         }
-        if (merged.phase === "revoked") {
-          savePinnedHost(null);
-          setPinnedHost(null);
-        }
-        return merged;
-      });
+      }
     },
-    []
+    [resetHostWorkspaceState]
   );
 
   const handleRefreshList = useCallback(
@@ -596,65 +796,98 @@ export const MobileApp: React.FC = () => {
     [handleStateUpdate, performBootstrap, loadArchivedThreads, notify]
   );
 
-  // Trigger bootstrap whenever transport reports linkReady & needs sync
+  // Trigger bootstrap whenever transport reports linkReady & needs sync (unless paused on explicit error)
   useEffect(() => {
-    if (conn.linkReady && (conn.phase === "resyncing" || (conn.phase === "ready" && !snapshot))) {
+    if (
+      conn.linkReady &&
+      !bootstrapError &&
+      (conn.phase === "resyncing" || (conn.phase === "ready" && !snapshot))
+    ) {
       void performBootstrap();
     }
-  }, [conn.linkReady, conn.phase, snapshot, performBootstrap]);
+  }, [conn.linkReady, conn.phase, snapshot, bootstrapError, performBootstrap]);
 
-  // Subscribe to native Tauri LAN transport events & initial state
+  // Subscribe to native Tauri LAN transport events FIRST, then query initial connection state
   useEffect(() => {
     if (!isMobileTauriRuntime()) return;
     let disposed = false;
     let unlistenEvents: (() => void) | null = null;
     let unlistenDeepLinks: (() => void) | null = null;
 
-    void getMobileConnectionState()
-      .then((st) => {
+    void (async () => {
+      try {
+        const fn = await subscribeMobileEvents(handleControlEvent, handleStateUpdate);
+        if (disposed) {
+          fn();
+          return;
+        }
+        unlistenEvents = fn;
+      } catch {
+        // proceed best-effort
+      }
+
+      if (disposed) return;
+
+      try {
+        const st = await getMobileConnectionState();
         if (disposed) return;
         handleStateUpdate(st);
-        if (st.phase === "unpaired" && !st.reconnecting && !st.host) {
+        const current = connRef.current;
+        if (
+          current.phase === "unpaired" &&
+          !current.reconnecting &&
+          !current.host &&
+          !current.linkReady
+        ) {
           const saved = loadPinnedHost();
           if (saved && saved.endpoints.length > 0) {
             void connectPinnedHost(saved.host, saved.endpoints)
-              .then((nextSt) => !disposed && handleStateUpdate(nextSt))
+              .then((nextSt) => {
+                if (!disposed) handleStateUpdate(nextSt);
+              })
               .catch(() => {});
           } else {
             setDiscovering(true);
             void discoverLanHosts(1500)
-              .then((hosts) => !disposed && setDiscoveredHosts(hosts))
+              .then((hosts) => {
+                if (!disposed) setDiscoveredHosts(hosts);
+              })
               .catch(() => {})
-              .finally(() => !disposed && setDiscovering(false));
+              .finally(() => {
+                if (!disposed) setDiscovering(false);
+              });
           }
         }
-      })
-      .catch(() => {});
-
-    void subscribeMobileEvents(handleControlEvent, handleStateUpdate)
-      .then((fn) => {
-        if (disposed) fn();
-        else unlistenEvents = fn;
-      })
-      .catch(() => {});
+      } catch {
+        // ignore initial state errors
+      }
+    })();
 
     void subscribeMobileDeepLinks((uri) => {
       if (disposed) return;
       setPairingError(null);
       setPairingBusy(true);
       void pairWithQr(uri)
-        .then((st) => handleStateUpdate(st))
-        .catch((err) => setPairingError(formatMobileError(err)))
-        .finally(() => setPairingBusy(false));
+        .then((st) => {
+          if (!disposed) handleStateUpdate(st);
+        })
+        .catch((err) => {
+          if (disposed) return;
+          const msg = formatMobileError(err);
+          setPairingError(msg);
+          notify(msg, true);
+        })
+        .finally(() => {
+          if (!disposed) setPairingBusy(false);
+        });
     }).then((fn) => {
       if (disposed) fn();
       else unlistenDeepLinks = fn;
     });
 
-    // iOS foreground resume probe (debounced, skipped during cold start or when idle on PairingScreen)
+    // iOS foreground & network-online resume probe (debounced, skipped during cold start or idle PairingScreen)
     let resumeTimer: number | null = null;
-    const onVisibility = () => {
-      if (document.visibilityState !== "visible") return;
+    const scheduleResumeProbe = (delayMs: number) => {
       const now = Date.now();
       if (now - mountedAtRef.current < 2000 || now - lastResumeAtRef.current < 2000) return;
       const cur = connRef.current;
@@ -662,22 +895,36 @@ export const MobileApp: React.FC = () => {
       if (!hasLiveContext) return;
       if (resumeTimer) window.clearTimeout(resumeTimer);
       resumeTimer = window.setTimeout(() => {
+        resumeTimer = null;
         lastResumeAtRef.current = Date.now();
         void resumeConnection()
-          .then((st) => !disposed && handleStateUpdate(st))
+          .then((st) => {
+            if (!disposed) handleStateUpdate(st);
+          })
           .catch(() => {});
-      }, 300);
+      }, delayMs);
     };
+
+    const onVisibility = () => {
+      if (document.visibilityState !== "visible") return;
+      scheduleResumeProbe(300);
+    };
+    const onOnline = () => {
+      scheduleResumeProbe(250);
+    };
+
     document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", onOnline);
 
     return () => {
       disposed = true;
       if (resumeTimer) window.clearTimeout(resumeTimer);
       document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", onOnline);
       unlistenEvents?.();
       unlistenDeepLinks?.();
     };
-  }, [handleControlEvent, handleStateUpdate]);
+  }, [handleControlEvent, handleStateUpdate, notify]);
 
   // Load turns, prototypes & initial project diff whenever entering a persisted thread
   useEffect(() => {
@@ -689,6 +936,7 @@ export const MobileApp: React.FC = () => {
     ) {
       return;
     }
+    turnsLruRef.current = touchLruThread(turnsLruRef.current, route.threadId);
     void loadThreadTurns(route.threadId);
     void loadThreadPrototypes(route.threadId);
     const threadRec = snapshot.threads.find((t) => t.threadId === route.threadId);
@@ -704,13 +952,21 @@ export const MobileApp: React.FC = () => {
     refreshDiffForThread,
   ]);
 
-  // Load archived threads lazily when entering Archived scope
+  // Load archived threads lazily when entering Archived scope once controlReady
   useEffect(() => {
-    if (route.screen !== "project" || route.scope.kind !== "archived" || !snapshot) return;
+    if (
+      route.screen !== "project" ||
+      route.scope.kind !== "archived" ||
+      !snapshot ||
+      !conn.controlReady
+    ) {
+      return;
+    }
     void loadArchivedThreads(true);
   }, [
     route.screen === "project" ? route.scope.kind : null,
     Boolean(snapshot),
+    conn.controlReady,
     loadArchivedThreads,
   ]);
 
@@ -745,25 +1001,69 @@ export const MobileApp: React.FC = () => {
 
   const handleStartQrScan = useCallback(async () => {
     setPairingError(null);
-    const nativeRes = await scanQrNative();
-    if (nativeRes.status === "scanned") {
-      await handleSubmitQrUri(nativeRes.uri);
-      return;
+    try {
+      const nativeRes = await scanQrNative();
+      if (nativeRes.status === "scanned") {
+        const validated = extractOlliePairingUri(nativeRes.uri);
+        if (!validated) {
+          setPairingError(
+            "该二维码不是 Ollie 桌面配对码，请扫描桌面「设置 → 远程控制」中的二维码。"
+          );
+          return;
+        }
+        await handleSubmitQrUri(validated);
+        return;
+      }
+      if (nativeRes.status === "cancelled") return;
+      if (nativeRes.status === "permission_denied") {
+        setQrModalConfig({
+          open: true,
+          skipNativeScan: true,
+          initialMode: "permission_denied",
+          initialError: nativeRes.message,
+        });
+        return;
+      }
+      setQrModalConfig({
+        open: true,
+        skipNativeScan: true,
+        initialMode: "web_camera",
+        initialError: nativeRes.message,
+      });
+    } catch (err) {
+      setQrModalConfig({
+        open: true,
+        skipNativeScan: true,
+        initialMode: "web_camera",
+        initialError: formatMobileError(err),
+      });
     }
-    if (nativeRes.status === "cancelled") return;
-    // Fallback to WebView QrScannerModal
-    setQrModalOpen(true);
   }, [handleSubmitQrUri]);
 
   const handlePairPin = useCallback(
-    async (endpoint: string, hostPubkeyB64: string, pin: string) => {
+    async (endpoints: string[], hostPubkeyB64: string, pin: string) => {
+      const candidates = endpoints.filter(Boolean);
+      if (candidates.length === 0) return;
       setPairingError(null);
       setPairingBusy(true);
       try {
-        const st = await pairWithPin(endpoint, hostPubkeyB64, pin);
-        handleStateUpdate(st);
-      } catch (err) {
-        setPairingError(formatMobileError(err));
+        let lastErr: unknown = null;
+        for (let i = 0; i < candidates.length; i += 1) {
+          const ep = candidates[i]!;
+          try {
+            const st = await pairWithPin(ep, hostPubkeyB64, pin);
+            handleStateUpdate(st);
+            return;
+          } catch (err) {
+            lastErr = err;
+            if (!shouldRetryPinEndpointOnError(err)) {
+              break;
+            }
+          }
+        }
+        if (lastErr !== null) {
+          setPairingError(formatMobileError(lastErr));
+        }
       } finally {
         setPairingBusy(false);
       }
@@ -789,44 +1089,39 @@ export const MobileApp: React.FC = () => {
     try {
       await disconnectHost();
       const latest = await getMobileConnectionState();
+      connRef.current = latest;
       setConn(latest);
     } catch {
-      setConn((prev) => ({
+      const fallback: MobileConnectionState = {
         ...INITIAL_CONN,
-        connectionGeneration: prev.connectionGeneration,
-      }));
+        connectionGeneration: connRef.current.connectionGeneration,
+      };
+      connRef.current = fallback;
+      setConn(fallback);
     }
-    setSnapshot(null);
-    inFlightDiffRef.current.clear();
-    diffSeqRef.current = {};
-    diffStateRef.current = {};
-    setDiffByThread({});
-    setDiffStateByThread({});
-    setRoute({ screen: "home" });
-  }, []);
+    resetHostWorkspaceState();
+  }, [resetHostWorkspaceState]);
 
   const handleForgetPinned = useCallback(async () => {
     savePinnedHost(null);
+    pinnedHostRef.current = null;
     setPinnedHost(null);
     setPairingError(null);
     try {
       await forgetPinnedHost();
       const latest = await getMobileConnectionState();
+      connRef.current = latest;
       setConn(latest);
     } catch {
-      setConn((prev) => ({
+      const fallback: MobileConnectionState = {
         ...INITIAL_CONN,
-        connectionGeneration: prev.connectionGeneration,
-      }));
+        connectionGeneration: connRef.current.connectionGeneration,
+      };
+      connRef.current = fallback;
+      setConn(fallback);
     }
-    setSnapshot(null);
-    inFlightDiffRef.current.clear();
-    diffSeqRef.current = {};
-    diffStateRef.current = {};
-    setDiffByThread({});
-    setDiffStateByThread({});
-    setRoute({ screen: "home" });
-  }, []);
+    resetHostWorkspaceState();
+  }, [resetHostWorkspaceState]);
 
   const catalog: MobileCatalogContext = useMemo(
     () => ({
@@ -929,6 +1224,7 @@ export const MobileApp: React.FC = () => {
         else if (patch.title) notify("已更新标题");
       } catch (err) {
         notify(formatMobileError(err), true);
+        throw err;
       } finally {
         setMetaBusy(false);
       }
@@ -964,8 +1260,11 @@ export const MobileApp: React.FC = () => {
           delete next[threadId];
           return next;
         });
+        inFlightTurnsRef.current.delete(threadId);
         inFlightDiffRef.current.delete(threadId);
         delete diffSeqRef.current[threadId];
+        turnsLruRef.current = turnsLruRef.current.filter((id) => id !== threadId);
+        diffLruRef.current = diffLruRef.current.filter((id) => id !== threadId);
         setDiffByThread((prev) => {
           if (!(threadId in prev)) return prev;
           const next = { ...prev };
@@ -1110,13 +1409,16 @@ export const MobileApp: React.FC = () => {
     return snapshot.pendingQuestions.filter((q) => q.threadId === activeThread.threadId);
   }, [activeThread, snapshot]);
 
-  const showPairing =
-    !snapshot &&
-    (conn.phase === "unpaired" ||
-      conn.phase === "pairing_pending" ||
-      conn.phase === "revoked" ||
-      conn.phase === "offline" ||
-      conn.phase === "connecting");
+  const menuThread = useMemo(() => {
+    if (!menuThreadId) return null;
+    return (
+      snapshot?.threads.find((t) => t.threadId === menuThreadId) ??
+      archivedThreads.find((t) => t.threadId === menuThreadId) ??
+      null
+    );
+  }, [menuThreadId, snapshot?.threads, archivedThreads]);
+
+  const showPairing = shouldShowPairingScreen(conn, snapshot);
 
   return (
     <div className="om-shell">
@@ -1136,14 +1438,49 @@ export const MobileApp: React.FC = () => {
           onStartQrScan={() => void handleStartQrScan()}
           onSubmitQrUri={(uri) => void handleSubmitQrUri(uri)}
           onDiscoverLan={() => void handleDiscoverLan()}
-          onPairPin={(ep, pk, pin) => void handlePairPin(ep, pk, pin)}
+          onPairPin={(eps, pk, pin) => void handlePairPin(eps, pk, pin)}
           onCancelPending={() => void handleDisconnect()}
         />
       ) : !snapshot ? (
-        <div className="om-empty-state" style={{ margin: "auto" }}>
-          <Loader2 size={24} className="om-spin" color="var(--om-blue)" />
-          <div className="om-empty-title">正在与桌面主机同步状态…</div>
-          <div className="om-empty-sub">Noise IK 加密通道已建立，正在加载项目与会话快照。</div>
+        <div className="om-empty-state" style={{ margin: "auto", maxWidth: 340 }}>
+          {bootstrapError && !resyncing ? (
+            <>
+              <AlertCircle size={26} color="var(--om-red)" />
+              <div className="om-empty-title">桌面状态同步失败</div>
+              <div className="om-empty-sub">{bootstrapError}</div>
+              <div style={{ display: "flex", gap: 8, marginTop: 8, width: "100%" }}>
+                <button
+                  type="button"
+                  className="om-btn primary full"
+                  onClick={() => void performBootstrap()}
+                >
+                  <RefreshCw size={14} />
+                  <span>重试同步</span>
+                </button>
+                <button
+                  type="button"
+                  className="om-btn full"
+                  onClick={() => void handleDisconnect()}
+                >
+                  <span>断开 / 切换主机</span>
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <Loader2 size={24} className="om-spin" color="var(--om-blue)" />
+              <div className="om-empty-title">正在与桌面主机同步状态…</div>
+              <div className="om-empty-sub">Noise IK 加密通道已建立，正在加载项目与会话快照。</div>
+              <button
+                type="button"
+                className="om-btn ghost sm"
+                style={{ marginTop: 8 }}
+                onClick={() => void handleDisconnect()}
+              >
+                断开 / 切换主机
+              </button>
+            </>
+          )}
         </div>
       ) : (
         <>
@@ -1159,17 +1496,32 @@ export const MobileApp: React.FC = () => {
                 <span>
                   {conn.phase === "offline"
                     ? "局域网连接已断开，写入已暂停"
-                    : "正在与桌面重新同步增量事件…"}
+                    : bootstrapError
+                      ? "同步失败，请点击重试"
+                      : "正在与桌面重新同步增量事件…"}
                 </span>
               </span>
               <button
                 type="button"
                 className="om-btn sm ghost"
                 style={{ minHeight: 24, padding: "0 8px", color: "inherit" }}
-                onClick={() => void resumeConnection().then(handleStateUpdate).catch(() => {})}
+                onClick={() => {
+                  if (connRef.current.linkReady && !connRef.current.controlReady) {
+                    void performBootstrap();
+                  } else {
+                    void resumeConnection()
+                      .then((st) => {
+                        handleStateUpdate(st);
+                        if (st.linkReady && !st.controlReady) {
+                          void performBootstrap();
+                        }
+                      })
+                      .catch((err) => notify(formatMobileError(err), true));
+                  }
+                }}
               >
                 <RefreshCw size={12} />
-                <span>重连</span>
+                <span>{conn.linkReady && !conn.controlReady ? "重试" : "重连"}</span>
               </button>
             </div>
           )}
@@ -1191,7 +1543,7 @@ export const MobileApp: React.FC = () => {
               onOpenThread={(threadId) =>
                 setRoute({ screen: "thread", threadId, returnTo: { screen: "home" } })
               }
-              onOpenThreadMenu={(th) => setMenuThread(th)}
+              onOpenThreadMenu={(th) => setMenuThreadId(th.threadId)}
               onQuickCreateDirectThread={() => handleStartDraftThread(null, { screen: "home" })}
               onRefresh={() => handleRefreshList()}
               canWrite={canWrite}
@@ -1213,8 +1565,10 @@ export const MobileApp: React.FC = () => {
               onCreateThread={(projectId) =>
                 handleStartDraftThread(projectId, { screen: "project", scope: route.scope })
               }
-              onOpenThreadMenu={(th) => setMenuThread(th)}
-              onRestoreArchived={(th) => void handleUpdateThreadMeta(th.threadId, { archived: false })}
+              onOpenThreadMenu={(th) => setMenuThreadId(th.threadId)}
+              onRestoreArchived={(th) =>
+                void handleUpdateThreadMeta(th.threadId, { archived: false }).catch(() => {})
+              }
               onRefresh={() =>
                 handleRefreshList({ includeArchived: route.scope.kind === "archived" })
               }
@@ -1249,7 +1603,7 @@ export const MobileApp: React.FC = () => {
               reorderingQueue={Boolean(reorderingByThread[activeThread.threadId])}
               catalog={catalog}
               onBack={() => setRoute(route.returnTo)}
-              onOpenThreadMenu={() => setMenuThread(activeThread)}
+              onOpenThreadMenu={() => setMenuThreadId(activeThread.threadId)}
               onLoadOlderTurns={() => {
                 const list = turnsByThread[activeThread.threadId] ?? [];
                 const oldestSeq = list[0]?.seq ?? null;
@@ -1260,7 +1614,9 @@ export const MobileApp: React.FC = () => {
               onSend={async (prompt, attachments) => {
                 try {
                   if (isMobileDraftThreadId(activeThread.threadId)) {
-                    // Materialize real Desktop thread on first message (matching Desktop sendDraftMessage)
+                    // Materialize real Desktop thread on first message (matching Desktop sendDraftMessage).
+                    // Navigate to the created thread immediately so retries after config/send failure
+                    // reuse the created thread without spawning duplicate orphan threads.
                     const draftKey = activeThread.threadId;
                     let created = await remoteApi.createThread(
                       activeThread.projectId ?? null,
@@ -1268,24 +1624,6 @@ export const MobileApp: React.FC = () => {
                       activeThread.activeAgentId,
                       activeThread.activeModelId ?? null
                     );
-                    const needsConfigSync =
-                      (activeThread.reasoningEffort ?? null) !== (created.reasoningEffort ?? null) ||
-                      (activeThread.inferenceSpeed ?? null) !== (created.inferenceSpeed ?? null) ||
-                      activeThread.executionMode !== created.executionMode;
-                    if (needsConfigSync) {
-                      const canSetMode = canSelectModeOnMobile(
-                        created.executionMode,
-                        activeThread.executionMode,
-                        activeProject,
-                        activeThread.activeAgentId,
-                        snapshot.device.capabilities.elevatePermissions
-                      );
-                      created = await remoteApi.updateThreadConfig(created.threadId, {
-                        reasoningEffort: activeThread.reasoningEffort ?? null,
-                        inferenceSpeed: activeThread.inferenceSpeed ?? null,
-                        executionMode: canSetMode ? activeThread.executionMode : undefined,
-                      });
-                    }
                     setSnapshot((prev) =>
                       prev
                         ? {
@@ -1307,6 +1645,36 @@ export const MobileApp: React.FC = () => {
                         ? { ...prev, threadId: created.threadId }
                         : prev
                     );
+
+                    const needsConfigSync =
+                      (activeThread.reasoningEffort ?? null) !== (created.reasoningEffort ?? null) ||
+                      (activeThread.inferenceSpeed ?? null) !== (created.inferenceSpeed ?? null) ||
+                      activeThread.executionMode !== created.executionMode;
+                    if (needsConfigSync) {
+                      const canSetMode = canSelectModeOnMobile(
+                        created.executionMode,
+                        activeThread.executionMode,
+                        activeProject,
+                        activeThread.activeAgentId,
+                        snapshot.device.capabilities.elevatePermissions
+                      );
+                      created = await remoteApi.updateThreadConfig(created.threadId, {
+                        reasoningEffort: activeThread.reasoningEffort ?? null,
+                        inferenceSpeed: activeThread.inferenceSpeed ?? null,
+                        executionMode: canSetMode ? activeThread.executionMode : undefined,
+                      });
+                      setSnapshot((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              threads: prev.threads.map((t) =>
+                                t.threadId === created.threadId ? created : t
+                              ),
+                            }
+                          : prev
+                      );
+                    }
+
                     const reqId = crypto.randomUUID();
                     await remoteApi.sendMessage(
                       reqId,
@@ -1336,6 +1704,11 @@ export const MobileApp: React.FC = () => {
                 }
               }}
               onUploadImage={async (file) => {
+                const sizeError = validateMobileImageUpload(file);
+                if (sizeError) {
+                  notify(sizeError, true);
+                  throw new Error(sizeError);
+                }
                 try {
                   const b64 = await readFileAsBase64(file);
                   return await remoteApi.uploadImage(file.name || "photo.jpg", b64);
@@ -1500,8 +1873,20 @@ export const MobileApp: React.FC = () => {
                   const q = await remoteApi.reorderQueue(tid, requestIds, previousQueue.revision);
                   upsertQueueState(q);
                 } catch (err) {
-                  upsertQueueState(previousQueue);
-                  notify(formatMobileError(err), true);
+                  const errMsg = formatMobileError(err);
+                  const latestQueue = snapshotRef.current?.queues.find((x) => x.threadId === tid);
+                  const hasNewerRevision = Boolean(
+                    latestQueue && latestQueue.revision > previousQueue.revision
+                  );
+                  setSnapshot((prev) => {
+                    if (!prev) return prev;
+                    const rolled = rollbackQueueState(prev.queues, previousQueue);
+                    return rolled.queues === prev.queues ? prev : { ...prev, queues: rolled.queues };
+                  });
+                  notify(errMsg, true);
+                  if (!hasNewerRevision && /revision|conflict/i.test(errMsg)) {
+                    void performBootstrap();
+                  }
                 } finally {
                   setReorderingByThread((prev) => {
                     if (!(tid in prev)) return prev;
@@ -1625,7 +2010,7 @@ export const MobileApp: React.FC = () => {
             canWrite={canWrite}
             canWorkspaceActions={snapshot.device.capabilities.workspaceActions}
             busy={metaBusy}
-            onClose={() => setMenuThread(null)}
+            onClose={() => setMenuThreadId(null)}
             onRename={(tid, title) => handleUpdateThreadMeta(tid, { title })}
             onTogglePin={(tid, pinned) => handleUpdateThreadMeta(tid, { pinned })}
             onToggleArchive={(tid, archived) => handleUpdateThreadMeta(tid, { archived })}
@@ -1637,10 +2022,13 @@ export const MobileApp: React.FC = () => {
 
       {/* Fallback WebView QR Scanner Modal (used when native AVFoundation scanner is unavailable) */}
       <QrScannerModal
-        open={qrModalOpen}
-        onClose={() => setQrModalOpen(false)}
+        open={qrModalConfig.open}
+        skipNativeScan={qrModalConfig.skipNativeScan}
+        initialMode={qrModalConfig.initialMode}
+        initialError={qrModalConfig.initialError}
+        onClose={() => setQrModalConfig((prev) => ({ ...prev, open: false }))}
         onScanned={(uri) => {
-          setQrModalOpen(false);
+          setQrModalConfig((prev) => ({ ...prev, open: false }));
           void handleSubmitQrUri(uri);
         }}
       />

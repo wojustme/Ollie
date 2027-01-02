@@ -59,6 +59,8 @@ const NEW_TAB_ATTACH_RETRY_DELAY_MS = 120;
  *   lastActivityAt: number;
  *   idleTimer: ReturnType<typeof setTimeout> | null;
  *   attachPromise: Promise<void> | null;
+ *   detachPromise: Promise<void> | null;
+ *   lazyAttachPromise: Promise<void> | null;
  *   enabledDomains: Set<string>;
  *   lastTitle: string;
  *   lastUrl: string;
@@ -415,6 +417,12 @@ export class CdpRouter {
 
     for (const [tabId, state] of entries) {
       this.#clearIdleTimer(state);
+      if (state.attachPromise) {
+        await state.attachPromise.catch(() => {});
+      }
+      if (state.detachPromise) {
+        await state.detachPromise.catch(() => {});
+      }
       if (state.debuggerAttached) {
         state.internalDetaching = true;
         state.debuggerAttached = false;
@@ -647,6 +655,12 @@ export class CdpRouter {
       for (const sid of state.sessions) {
         this.#sessionToTab.delete(sid);
       }
+      if (state.attachPromise) {
+        await state.attachPromise.catch(() => {});
+      }
+      if (state.detachPromise) {
+        await state.detachPromise.catch(() => {});
+      }
       if (state.debuggerAttached) {
         state.internalDetaching = true;
         state.debuggerAttached = false;
@@ -709,6 +723,8 @@ export class CdpRouter {
         lastActivityAt: this.#now(),
         idleTimer: null,
         attachPromise: null,
+        detachPromise: null,
+        lazyAttachPromise: null,
         enabledDomains: new Set(),
         lastTitle: tab.title ?? "",
         lastUrl: currentUrl,
@@ -731,7 +747,10 @@ export class CdpRouter {
       } catch (err) {
         state.sessions.delete(sessionId);
         this.#sessionToTab.delete(sessionId);
-        if (createdState || state.sessions.size === 0) {
+        if (
+          this.#tabStates.get(tabId) === state &&
+          (createdState || state.sessions.size === 0)
+        ) {
           this.#clearIdleTimer(state);
           this.#tabStates.delete(tabId);
         }
@@ -775,6 +794,15 @@ export class CdpRouter {
     this.#clearIdleTimer(state);
     this.#tabStates.delete(tabId);
 
+    let changed = false;
+    if (state.attachPromise) {
+      await state.attachPromise.catch(() => {});
+      changed = true;
+    }
+    if (state.detachPromise) {
+      await state.detachPromise.catch(() => {});
+      changed = true;
+    }
     if (state.debuggerAttached) {
       state.internalDetaching = true;
       state.debuggerAttached = false;
@@ -785,6 +813,9 @@ export class CdpRouter {
       } finally {
         state.internalDetaching = false;
       }
+      changed = true;
+    }
+    if (changed) {
       this.#onStateChange();
     }
 
@@ -815,49 +846,67 @@ export class CdpRouter {
       state.enabledDomains.add(method);
     }
 
-    if (state.lazyPending) {
-      if (AUTO_REENABLE_DOMAINS.includes(method)) {
-        return {};
-      }
-      if (method === "Page.navigate") {
-        return this.#navigateFromNewTabAndAttach(state, params);
-      }
-      // Check if the user manually navigated the new-tab page to a regular site.
-      const tab = await this.#chrome.tabs.get(tabId);
-      const liveUrl = tab.url ?? tab.pendingUrl ?? "";
-      if (isNewTabUrl(liveUrl)) {
-        throw new CdpRouterError(
-          -32000,
-          `Cannot execute '${method}' on chrome://newtab/ before navigating to a web page`,
-        );
-      }
-      if (isRestrictedDebugUrl(liveUrl)) {
-        throw new CdpRouterError(
-          -32000,
-          `Cannot attach debugger to restricted URL: ${liveUrl}`,
-        );
-      }
-      state.lazyPending = false;
-      await this.#ensureDebuggerAttached(state, { reenableDomains: true });
-    } else if (!state.debuggerAttached) {
-      // Idle auto-detached (or waiting on attach): check whether tab is currently on newtab.
-      if (method === "Page.navigate") {
-        try {
-          const tab = await this.#chrome.tabs.get(tabId);
-          const liveUrl = tab.url ?? tab.pendingUrl ?? "";
-          if (isNewTabUrl(liveUrl)) {
-            return this.#navigateFromNewTabAndAttach(state, params);
-          }
-        } catch {
-          throw new CdpRouterError(-32000, `Tab ${tabId} not found`);
-        }
-      }
-      await this.#ensureDebuggerAttached(state, { reenableDomains: true });
-    }
-
+    // Increment inFlightCount BEFORE awaiting any attach/navigation so idle auto-detach
+    // never races with an active command or re-attach transition.
     state.inFlightCount += 1;
-    this.#touchActivity(state);
     try {
+      while (state.lazyAttachPromise) {
+        await state.lazyAttachPromise.catch(() => {});
+      }
+      if (this.#tabStates.get(tabId) !== state) {
+        throw new CdpRouterError(
+          -32000,
+          `Session ${sessionId} is no longer attached`,
+        );
+      }
+
+      if (state.lazyPending) {
+        if (AUTO_REENABLE_DOMAINS.includes(method)) {
+          return {};
+        }
+        if (method === "Page.navigate") {
+          return await this.#navigateFromNewTabAndAttach(state, params);
+        }
+        // Check if the user manually navigated the new-tab page to a regular site.
+        const tab = await this.#chrome.tabs.get(tabId);
+        const liveUrl = tab.url ?? tab.pendingUrl ?? "";
+        if (isNewTabUrl(liveUrl)) {
+          throw new CdpRouterError(
+            -32000,
+            `Cannot execute '${method}' on chrome://newtab/ before navigating to a web page`,
+          );
+        }
+        if (isRestrictedDebugUrl(liveUrl)) {
+          throw new CdpRouterError(
+            -32000,
+            `Cannot attach debugger to restricted URL: ${liveUrl}`,
+          );
+        }
+        await this.#ensureDebuggerAttached(state, { reenableDomains: true });
+      } else if (!state.debuggerAttached) {
+        // Idle auto-detached (or waiting on attach): check whether tab is currently on newtab.
+        if (method === "Page.navigate") {
+          try {
+            const tab = await this.#chrome.tabs.get(tabId);
+            const liveUrl = tab.url ?? tab.pendingUrl ?? "";
+            if (isNewTabUrl(liveUrl)) {
+              return await this.#navigateFromNewTabAndAttach(state, params);
+            }
+          } catch {
+            throw new CdpRouterError(-32000, `Tab ${tabId} not found`);
+          }
+        }
+        await this.#ensureDebuggerAttached(state, { reenableDomains: true });
+      }
+
+      if (this.#tabStates.get(tabId) !== state || !state.debuggerAttached) {
+        throw new CdpRouterError(
+          -32000,
+          `Session ${sessionId} is no longer attached`,
+        );
+      }
+
+      this.#touchActivity(state);
       const result = await this.#chrome.debugger.sendCommand(
         { tabId },
         method,
@@ -874,6 +923,10 @@ export class CdpRouter {
 
   /**
    * Leave `chrome://newtab/` via `chrome.tabs.update` before attaching `chrome.debugger`.
+   * Serialized via `state.lazyAttachPromise` so concurrent commands never race the
+   * `lazyPending` transition, and restores `lazyPending = true` cleanly if attach fails
+   * while the tab is still on a New Tab page.
+   *
    * @param {TabAttachmentState} state
    * @param {Record<string, unknown>} params
    * @returns {Promise<Record<string, unknown>>}
@@ -890,37 +943,71 @@ export class CdpRouter {
       );
     }
 
-    const updated = await this.#chrome.tabs.update(state.tabId, { url: rawUrl });
-    const immediateUrl = updated?.url ?? "";
-    if (!immediateUrl || isNewTabUrl(immediateUrl)) {
-      await this.#waitForTabToLeaveNewTab(state.tabId, NEW_TAB_WAIT_TIMEOUT_MS);
-    }
-
-    state.lazyPending = false;
-    state.lastUrl = rawUrl;
-
-    // Retry briefly in case Chrome is still transitioning the renderer off chrome://newtab/.
-    /** @type {unknown} */
-    let lastError = null;
-    for (let attempt = 0; attempt < NEW_TAB_ATTACH_RETRIES; attempt += 1) {
-      try {
-        await this.#ensureDebuggerAttached(state, { reenableDomains: true });
-        lastError = null;
-        break;
-      } catch (err) {
-        lastError = err;
-        const msg = err instanceof Error ? err.message : String(err);
-        const transientChromeUrl =
-          /chrome:\/\//i.test(msg) || /cannot access/i.test(msg);
-        if (!transientChromeUrl || attempt === NEW_TAB_ATTACH_RETRIES - 1) {
-          throw err;
-        }
-        await sleep(NEW_TAB_ATTACH_RETRY_DELAY_MS);
+    const doNavigateAndAttach = async () => {
+      const updated = await this.#chrome.tabs.update(state.tabId, { url: rawUrl });
+      const immediateUrl = updated?.url ?? "";
+      if (!immediateUrl || isNewTabUrl(immediateUrl)) {
+        await this.#waitForTabToLeaveNewTab(state.tabId, NEW_TAB_WAIT_TIMEOUT_MS);
       }
-    }
 
-    if (lastError) {
-      throw lastError;
+      if (this.#tabStates.get(state.tabId) !== state) {
+        throw new CdpRouterError(
+          -32000,
+          `Tab ${state.tabId} was detached while navigating from new tab`,
+        );
+      }
+
+      state.lastUrl = rawUrl;
+
+      // Retry briefly in case Chrome is still transitioning the renderer off chrome://newtab/.
+      /** @type {unknown} */
+      let lastError = null;
+      for (let attempt = 0; attempt < NEW_TAB_ATTACH_RETRIES; attempt += 1) {
+        if (this.#tabStates.get(state.tabId) !== state) {
+          throw new CdpRouterError(
+            -32000,
+            `Tab ${state.tabId} was detached while attaching debugger`,
+          );
+        }
+        try {
+          await this.#ensureDebuggerAttached(state, { reenableDomains: true });
+          lastError = null;
+          break;
+        } catch (err) {
+          lastError = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          const transientChromeUrl =
+            /chrome:\/\//i.test(msg) || /cannot access/i.test(msg);
+          if (!transientChromeUrl || attempt === NEW_TAB_ATTACH_RETRIES - 1) {
+            break;
+          }
+          await sleep(NEW_TAB_ATTACH_RETRY_DELAY_MS);
+        }
+      }
+
+      if (lastError) {
+        // Restore lazyPending cleanly if the tab is still sitting on chrome://newtab/.
+        try {
+          const liveTab = await this.#chrome.tabs.get(state.tabId);
+          const liveUrl = liveTab.url ?? liveTab.pendingUrl ?? "";
+          if (isNewTabUrl(liveUrl)) {
+            state.lazyPending = true;
+          }
+        } catch {
+          // Tab closed or unavailable.
+        }
+        throw lastError;
+      }
+    };
+
+    const promise = doNavigateAndAttach();
+    state.lazyAttachPromise = promise;
+    try {
+      await promise;
+    } finally {
+      if (state.lazyAttachPromise === promise) {
+        state.lazyAttachPromise = null;
+      }
     }
 
     return { frameId: "main" };
@@ -986,6 +1073,15 @@ export class CdpRouter {
    * @returns {Promise<void>}
    */
   async #ensureDebuggerAttached(state, options) {
+    while (state.detachPromise) {
+      await state.detachPromise.catch(() => {});
+    }
+    if (this.#tabStates.get(state.tabId) !== state) {
+      throw new CdpRouterError(
+        -32000,
+        `Tab ${state.tabId} is no longer attached`,
+      );
+    }
     if (state.debuggerAttached) {
       this.#touchActivity(state);
       return;
@@ -996,7 +1092,23 @@ export class CdpRouter {
     }
 
     const doAttach = async () => {
+      while (state.detachPromise) {
+        await state.detachPromise.catch(() => {});
+      }
+      if (this.#tabStates.get(state.tabId) !== state) {
+        throw new CdpRouterError(
+          -32000,
+          `Tab ${state.tabId} was detached before debugger attach started`,
+        );
+      }
+
       const tab = await this.#chrome.tabs.get(state.tabId);
+      if (this.#tabStates.get(state.tabId) !== state) {
+        throw new CdpRouterError(
+          -32000,
+          `Tab ${state.tabId} was detached before debugger attach started`,
+        );
+      }
       const currentUrl = tab.url ?? tab.pendingUrl ?? "";
       if (isRestrictedDebugUrl(currentUrl)) {
         throw new CdpRouterError(
@@ -1011,10 +1123,29 @@ export class CdpRouter {
         { tabId: state.tabId },
         CDP_PROTOCOL_VERSION,
       );
+
+      // If detachAll / Target.detachFromTarget / tab removal evicted `state` while
+      // `chrome.debugger.attach` was in flight, immediately detach and abort.
+      if (this.#tabStates.get(state.tabId) !== state) {
+        state.internalDetaching = true;
+        state.debuggerAttached = false;
+        try {
+          await this.#chrome.debugger.detach({ tabId: state.tabId });
+        } catch {
+          // Tab or debugger may already be gone.
+        } finally {
+          state.internalDetaching = false;
+        }
+        throw new CdpRouterError(
+          -32000,
+          `Tab ${state.tabId} was detached while debugger attach was in progress`,
+        );
+      }
+
+      this.#clearIdleTimer(state);
       state.debuggerAttached = true;
       state.idleDetached = false;
       state.lazyPending = false;
-      this.#touchActivity(state);
       this.#onStateChange();
 
       if (options.reenableDomains) {
@@ -1023,6 +1154,9 @@ export class CdpRouter {
           ...state.enabledDomains,
         ]);
         for (const domainMethod of domains) {
+          if (this.#tabStates.get(state.tabId) !== state || !state.debuggerAttached) {
+            break;
+          }
           try {
             await this.#chrome.debugger.sendCommand(
               { tabId: state.tabId },
@@ -1033,6 +1167,11 @@ export class CdpRouter {
             // Non-fatal: individual domain enable may not apply on transitional frames.
           }
         }
+      }
+
+      // Defer idle timer arming until after domain re-enable finishes.
+      if (this.#tabStates.get(state.tabId) === state && state.debuggerAttached) {
+        this.#touchActivity(state);
       }
     };
 
@@ -1080,7 +1219,11 @@ export class CdpRouter {
    * @returns {Promise<void>}
    */
   async #maybeIdleDetach(state) {
-    if (this.#tabStates.get(state.tabId) !== state || !state.debuggerAttached) {
+    if (
+      this.#tabStates.get(state.tabId) !== state ||
+      !state.debuggerAttached ||
+      state.detachPromise
+    ) {
       return;
     }
     if (state.inFlightCount > 0) {
@@ -1097,17 +1240,31 @@ export class CdpRouter {
       return;
     }
 
-    state.internalDetaching = true;
-    state.debuggerAttached = false;
-    state.idleDetached = true;
+    const doDetach = async () => {
+      state.internalDetaching = true;
+      state.debuggerAttached = false;
+      state.idleDetached = true;
+      try {
+        await this.#chrome.debugger.detach({ tabId: state.tabId });
+      } catch {
+        // Tab may already be detached or closed.
+      } finally {
+        state.internalDetaching = false;
+      }
+      if (this.#tabStates.get(state.tabId) === state) {
+        this.#onStateChange();
+      }
+    };
+
+    const promise = doDetach();
+    state.detachPromise = promise;
     try {
-      await this.#chrome.debugger.detach({ tabId: state.tabId });
-    } catch {
-      // Tab may already be detached or closed.
+      await promise;
     } finally {
-      state.internalDetaching = false;
+      if (state.detachPromise === promise) {
+        state.detachPromise = null;
+      }
     }
-    this.#onStateChange();
   }
 
   /**

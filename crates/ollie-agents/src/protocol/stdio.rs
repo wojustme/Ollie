@@ -6,7 +6,7 @@ use ollie_core::{AgentExecutionMode, AgentProtocolKind, ApprovalDecision};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::sync::mpsc;
 
 use crate::manifest::{build_sanitized_env, current_host_env, AgentManifest};
@@ -14,10 +14,11 @@ use crate::process::{spawn_agent_process, terminate_child};
 use crate::protocol::normalizer::{parse_protocol_line, ParsedProtocolEvent};
 use crate::protocol::{
     build_prompt_with_context, classify_risk_level, collect_attachment_dirs, emit_event,
-    evaluate_permission, evaluate_question, is_rate_limit_message, ActivityWatchdog, AgentError,
-    AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest, ApprovalPrompt,
-    CancellationToken, PermissionGate, QuestionGate, QuestionPrompt, TurnAccumulator,
-    TurnOutcomeStatus,
+    evaluate_permission, evaluate_question, is_rate_limit_message, read_lossy_line_limited_inner,
+    ActivityWatchdog, AgentError, AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome,
+    AgentTurnRequest, ApprovalPrompt, CancellationToken, LossyLineReader, PermissionGate,
+    QuestionGate, QuestionPrompt, TurnAccumulator, TurnOutcomeStatus, MAX_CLI_LINE_BYTES,
+    MAX_CLI_STDERR_LINE_BYTES,
 };
 
 fn map_mode_to_dsh_headless(mode: AgentExecutionMode) -> Option<&'static str> {
@@ -193,8 +194,16 @@ pub async fn run_stdio_turn(
     let stderr_buf = Arc::new(Mutex::new(String::new()));
     let stderr_clone = stderr_buf.clone();
     let stderr_handle = tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
+        let mut reader = BufReader::new(stderr);
+        let mut line_buf = Vec::new();
+        while let Ok(Some(line)) = read_lossy_line_limited_inner(
+            &mut reader,
+            &mut line_buf,
+            MAX_CLI_STDERR_LINE_BYTES,
+            true,
+        )
+        .await
+        {
             let mut buf = stderr_clone.lock();
             if !buf.is_empty() {
                 buf.push('\n');
@@ -205,7 +214,7 @@ pub async fn run_stdio_turn(
     });
 
     let watchdog = ActivityWatchdog::new(request.idle_timeout);
-    let mut stdout_lines = BufReader::new(stdout).lines();
+    let mut stdout_lines = LossyLineReader::new(BufReader::new(stdout), MAX_CLI_LINE_BYTES, false);
     let mut acc = TurnAccumulator::default();
     let mut cancelled = false;
     let mut timed_out = false;

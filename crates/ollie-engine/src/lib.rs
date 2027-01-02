@@ -170,14 +170,17 @@ impl OllieEngine {
         } else {
             ollie_core::ComputerUseSettings::default()
         };
+        let event_hub = Arc::new(EngineEventHub::new());
         let computer = Arc::new(computer::ComputerCoordinator::new(
             &paths,
             &initial_computer_settings,
             Arc::clone(&bridge),
+            Arc::clone(&event_hub),
         ));
         let prototypes = Arc::new(prototype_mcp::PrototypeCoordinator::new(
             Arc::clone(&store),
             Arc::clone(&bridge),
+            Arc::clone(&event_hub),
         ));
         let engine = Arc::new(Self {
             paths,
@@ -199,7 +202,7 @@ impl OllieEngine {
             live_trajectory_senders: Mutex::new(HashMap::new()),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_questions: Mutex::new(HashMap::new()),
-            event_hub: Arc::new(EngineEventHub::new()),
+            event_hub,
             remote_control_enabled: AtomicBool::new(false),
             quitting: AtomicBool::new(false),
         });
@@ -225,16 +228,19 @@ impl OllieEngine {
         } else {
             ollie_core::ComputerUseSettings::default()
         };
+        let event_hub = Arc::new(EngineEventHub::new());
         let computer = Arc::new(computer::ComputerCoordinator::with_backend(
             &paths,
             &initial_computer_settings,
             Arc::clone(&bridge),
+            Arc::clone(&event_hub),
             backend,
             std::time::Duration::from_millis(0),
         ));
         let prototypes = Arc::new(prototype_mcp::PrototypeCoordinator::new(
             Arc::clone(&store),
             Arc::clone(&bridge),
+            Arc::clone(&event_hub),
         ));
         let engine = Arc::new(Self {
             paths,
@@ -256,7 +262,7 @@ impl OllieEngine {
             live_trajectory_senders: Mutex::new(HashMap::new()),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_questions: Mutex::new(HashMap::new()),
-            event_hub: Arc::new(EngineEventHub::new()),
+            event_hub,
             remote_control_enabled: AtomicBool::new(false),
             quitting: AtomicBool::new(false),
         });
@@ -738,35 +744,78 @@ impl OllieEngine {
     // Approvals & QuestionGate
     // =========================================================================
 
+    pub(crate) fn restore_running_status_if_no_pending_gates(&self, thread_id: &str) {
+        if !self.running_turns.lock().contains_key(thread_id) {
+            return;
+        }
+        let has_approvals = self
+            .pending_approvals
+            .lock()
+            .values()
+            .any(|entry| entry.thread_id == thread_id);
+        let has_questions = self
+            .pending_questions
+            .lock()
+            .values()
+            .any(|entry| entry.thread_id == thread_id);
+        let next_status = if has_approvals {
+            ThreadStatus::AwaitingApproval
+        } else if has_questions {
+            ThreadStatus::AwaitingQuestion
+        } else {
+            ThreadStatus::Running
+        };
+        if let Ok(updated_thread) = self.store.update_thread_runtime_state(
+            thread_id,
+            ThreadRuntimeUpdate {
+                status: Some(next_status),
+                ..Default::default()
+            },
+        ) {
+            self.emit(EngineEvent::ThreadUpdated {
+                thread: updated_thread,
+            });
+        }
+    }
+
     pub fn resolve_approval(
         &self,
         approval_id: &str,
         decision: ApprovalDecision,
         reason: Option<&str>,
     ) -> OllieResult<ApprovalRequest> {
-        let (approval, auto_resolved) = {
+        let grant = match decision {
+            ApprovalDecision::AllowTurn => Some(TurnGrant::Tools),
+            ApprovalDecision::AllowSession => Some(TurnGrant::FullAccess),
+            _ => None,
+        };
+        // Pre-read thread_id / builtin flag and check SSH state outside `pending_approvals` lock.
+        let (thread_id, is_builtin) = {
+            let pending = self.pending_approvals.lock();
+            let entry = pending
+                .get(approval_id)
+                .filter(|entry| !entry.tx.is_closed())
+                .ok_or_else(|| OllieError::InvalidInput("approval is no longer active".into()))?;
+            (entry.thread_id.clone(), entry.preview.is_some())
+        };
+        if let Some(ssh) = self.ssh_for_thread(&thread_id)? {
+            if (!is_builtin && grant.is_some())
+                || decision == ApprovalDecision::AllowAlways
+                || !self.ssh_status(&ssh)
+            {
+                return Err(OllieError::PermissionDenied(
+                    "SSH approvals apply only to the current connected request".into(),
+                ));
+            }
+        }
+
+        let (approval, auto_resolved, updated_thread) = {
             use ollie_agents::ApprovalOptionKind;
             let mut pending = self.pending_approvals.lock();
             let entry = pending
                 .get(approval_id)
                 .filter(|entry| !entry.tx.is_closed())
                 .ok_or_else(|| OllieError::InvalidInput("approval is no longer active".into()))?;
-            let grant = match decision {
-                ApprovalDecision::AllowTurn => Some(TurnGrant::Tools),
-                ApprovalDecision::AllowSession => Some(TurnGrant::FullAccess),
-                _ => None,
-            };
-            if let Some(ssh) = self.ssh_for_thread(&entry.thread_id)? {
-                let is_builtin = entry.preview.is_some();
-                if (!is_builtin && grant.is_some())
-                    || decision == ApprovalDecision::AllowAlways
-                    || !self.ssh_status(&ssh)
-                {
-                    return Err(OllieError::PermissionDenied(
-                        "SSH approvals apply only to the current connected request".into(),
-                    ));
-                }
-            }
             // Wider Ollie scopes still use the CLI's single-use option. Never
             // turn a native "remember" option into a conversation-wide grant.
             let supported = match decision {
@@ -809,9 +858,6 @@ impl OllieEngine {
             if let Some(scope) = grant {
                 *entry.grant.lock() = scope;
             }
-            if let Some(thread) = updated_thread {
-                self.emit(EngineEvent::ThreadUpdated { thread });
-            }
             let reply = if grant.is_some() {
                 ApprovalDecision::Allow
             } else {
@@ -822,9 +868,12 @@ impl OllieEngine {
                     let _ = entry.tx.send(reply);
                 }
             }
-            (approval, auto_resolved)
+            (approval, auto_resolved, updated_thread)
         };
 
+        if let Some(thread) = updated_thread {
+            self.emit(EngineEvent::ThreadUpdated { thread });
+        }
         if decision != ApprovalDecision::Deny {
             self.computer.reset_takeover(&approval.thread_id);
         }
@@ -863,16 +912,26 @@ impl OllieEngine {
         question_id: &str,
         answer: String,
     ) -> OllieResult<QuestionRequest> {
-        let question = {
-            let mut pending = self.pending_questions.lock();
+        // Check SSH status outside `pending_questions` lock.
+        let thread_id = {
+            let pending = self.pending_questions.lock();
             let entry = pending
                 .get(question_id)
+                .filter(|entry| !entry.tx.is_closed())
                 .ok_or_else(|| OllieError::InvalidInput("question is no longer active".into()))?;
-            if let Some(ssh) = self.ssh_for_thread(&entry.thread_id)? {
-                if !self.ssh_status(&ssh) {
-                    return Err(OllieError::PermissionDenied("SSH disconnected".into()));
-                }
+            entry.thread_id.clone()
+        };
+        if let Some(ssh) = self.ssh_for_thread(&thread_id)? {
+            if !self.ssh_status(&ssh) {
+                return Err(OllieError::PermissionDenied("SSH disconnected".into()));
             }
+        }
+        let question = {
+            let mut pending = self.pending_questions.lock();
+            let _entry = pending
+                .get(question_id)
+                .filter(|entry| !entry.tx.is_closed())
+                .ok_or_else(|| OllieError::InvalidInput("question is no longer active".into()))?;
             let question = self.store.answer_question(question_id, &answer)?;
             if let Some(entry) = pending.remove(question_id) {
                 let _ = entry.tx.send(Some(answer));
@@ -1170,9 +1229,27 @@ fn is_default_thread_title(title: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("new thread")
         || trimmed.eq_ignore_ascii_case("new chat")
         || trimmed == "新对话"
+        || trimmed == "新会话"
         || trimmed == "新建会话"
         || trimmed == "新单聊"
         || trimmed == "新建单聊"
+}
+
+fn build_turn_auto_title(prompt: &str, attachments: &[AttachmentRef]) -> Option<String> {
+    let from_prompt = build_heuristic_title(prompt);
+    if !is_default_thread_title(&from_prompt) {
+        return Some(from_prompt);
+    }
+    for att in attachments {
+        let name = att.name.trim();
+        if !name.is_empty() {
+            let from_att = build_heuristic_title(name);
+            if !is_default_thread_title(&from_att) {
+                return Some(from_att);
+            }
+        }
+    }
+    None
 }
 
 fn build_short_code(approval_id: &str) -> String {

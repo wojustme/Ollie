@@ -115,6 +115,7 @@ export const MobilePendingRequests: React.FC<MobilePendingRequestsProps> = ({
         <div className="om-pending-body">
           {active.kind === "approval" ? (
             <MobileApprovalCard
+              key={active.approval.approvalId}
               approval={active.approval}
               thread={thread}
               project={project}
@@ -125,6 +126,7 @@ export const MobilePendingRequests: React.FC<MobilePendingRequestsProps> = ({
             />
           ) : (
             <MobileQuestionCard
+              key={active.question.questionId}
               question={active.question}
               canWrite={canWrite}
               canAnswer={canAnswer}

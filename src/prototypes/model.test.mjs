@@ -312,3 +312,60 @@ test("preview backend supports rename, delete, and cross-thread copy/promote", a
 
   prunePreviewPrototypes(targetTurn.threadId, []);
 });
+
+test("canvasBridge bounds statusByThread with LRU eviction and supports forgetting deleted threads", async () => {
+  const {
+    publishPrototypeCanvasStatus,
+    getPrototypeCanvasStatus,
+    forgetPrototypeCanvasStatus,
+  } = await import("./canvasBridge.ts");
+
+  for (let i = 0; i < 140; i++) {
+    publishPrototypeCanvasStatus({
+      threadId: `thr_lru_${i}`,
+      count: 1,
+      latestVersion: 1,
+      latestTitle: `Proto ${i}`,
+      open: false,
+    });
+  }
+  // Oldest entries beyond 128 cap are evicted; recent ones are retained
+  assert.equal(getPrototypeCanvasStatus("thr_lru_0").count, 0);
+  assert.equal(getPrototypeCanvasStatus("thr_lru_139").count, 1);
+
+  forgetPrototypeCanvasStatus("thr_lru_139");
+  assert.equal(getPrototypeCanvasStatus("thr_lru_139").count, 0);
+
+  for (let i = 0; i < 140; i++) forgetPrototypeCanvasStatus(`thr_lru_${i}`);
+});
+
+test("desktop streaming performance and lifecycle invariants stay intact in UI modules", () => {
+  const trajView = readFileSync(new URL("../panes/trajectory/TrajectoryView.tsx", import.meta.url), "utf8");
+  assert.ok(trajView.includes("const TRAJECTORY_VIRTUOSO_COMPONENTS"));
+  assert.ok(trajView.includes("components={TRAJECTORY_VIRTUOSO_COMPONENTS}"));
+  assert.ok(!trajView.includes("Footer: footer ? () =>"));
+
+  const swimlane = readFileSync(new URL("../panes/trajectory/TrajectorySwimlane.tsx", import.meta.url), "utf8");
+  assert.ok(swimlane.includes("canvas.width !== pixelWidth || canvas.height !== pixelHeight"));
+  assert.ok(swimlane.includes("ctx.setTransform(dpr, 0, 0, dpr, 0, 0)"));
+
+  const canvas = readFileSync(new URL("./PrototypeCanvas.tsx", import.meta.url), "utf8");
+  assert.ok(canvas.includes("React.memo(function PrototypeCanvas"));
+  assert.ok(canvas.includes("panel.current.style.width = `${next}%`"));
+
+  const frame = readFileSync(new URL("./PrototypeFrame.tsx", import.meta.url), "utf8");
+  assert.ok(frame.includes("React.memo(function PrototypeFrame"));
+
+  const filesPanel = readFileSync(new URL("../workbench/FilesPanel.tsx", import.meta.url), "utf8");
+  assert.ok(filesPanel.includes("jumpSeq"));
+  assert.ok(filesPanel.includes("lastHandledJumpSeqRef"));
+
+  const composer = readFileSync(new URL("../components/Composer.tsx", import.meta.url), "utf8");
+  assert.ok(composer.includes("const before = draft.read();"));
+  assert.ok(composer.includes("if (draft.read() !== before) return;"));
+
+  const remote = readFileSync(new URL("../panes/settings/RemoteControlSection.tsx", import.meta.url), "utf8");
+  assert.ok(remote.includes("mountedRef"));
+  assert.ok(remote.includes("seqRef"));
+  assert.ok(remote.includes("document.hidden"));
+});

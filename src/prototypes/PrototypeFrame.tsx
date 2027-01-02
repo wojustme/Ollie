@@ -1,4 +1,4 @@
-import { useImperativeHandle, useEffect, type Ref, useRef, useState } from "react";
+import React, { useImperativeHandle, useEffect, type Ref, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { isTauriRuntime } from "../ipc/commands";
 import { pickedTarget, prototypeStatus, PROTOTYPE_VIEWPORTS, type PickedElement, type PrototypeDevice } from "./model";
@@ -52,7 +52,7 @@ function parseMultiPick(raw: unknown): PickedElement[] {
   return items;
 }
 
-export function PrototypeFrame({
+export const PrototypeFrame = React.memo(function PrototypeFrame({
   html, device, title, zh, onPick, onPickMulti, onIssue, picking, selected, handle, zoom,
 }: PrototypeFrameProps) {
   const frame = useRef<HTMLIFrameElement>(null);
@@ -228,4 +228,4 @@ export function PrototypeFrame({
       </div>
     </div>
   );
-}
+});

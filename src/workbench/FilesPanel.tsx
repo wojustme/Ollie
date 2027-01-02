@@ -158,11 +158,12 @@ function FileTree(props: TreeProps) {
   );
 }
 
-function FilePreview({ scope, path, onInsert, jumpLine }: {
+function FilePreview({ scope, path, onInsert, jumpLine, jumpSeq = 0 }: {
   scope: Scope;
   path: string;
   onInsert: Props["onInsert"];
   jumpLine?: number;
+  jumpSeq?: number;
 }) {
   const { t, locale } = useI18n();
   const zh = locale === "zh-CN";
@@ -179,6 +180,7 @@ function FilePreview({ scope, path, onInsert, jumpLine }: {
   const [saving, setSaving] = useState(false);
   const searchBox = useRef<HTMLInputElement>(null);
   const code = useRef<VirtuosoHandle>(null);
+  const lastHandledJumpSeqRef = useRef(0);
   useEffect(() => {
     if (!revealed) return;
     let current = true;
@@ -189,14 +191,17 @@ function FilePreview({ scope, path, onInsert, jumpLine }: {
     return () => { current = false; };
   }, [scope, path, revealed]);
 
+  const hasPreviewText = Boolean(preview?.text);
   useEffect(() => {
-    if (jumpLine && preview?.text) {
-      setSelection({ anchor: jumpLine, end: jumpLine });
-      requestAnimationFrame(() => {
-        code.current?.scrollToIndex({ index: Math.max(0, jumpLine - 1), align: "center" });
-      });
-    }
-  }, [jumpLine, preview]);
+    if (!jumpLine || !jumpSeq || !hasPreviewText || editing) return;
+    if (lastHandledJumpSeqRef.current === jumpSeq) return;
+    lastHandledJumpSeqRef.current = jumpSeq;
+    setSelection({ anchor: jumpLine, end: jumpLine });
+    const frame = requestAnimationFrame(() => {
+      code.current?.scrollToIndex({ index: Math.max(0, jumpLine - 1), align: "center" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [jumpLine, jumpSeq, hasPreviewText, editing]);
 
   const lines = useMemo(() => preview?.text?.split(/\r?\n/) ?? [], [preview]);
   const matches = useMemo(() => {
@@ -561,6 +566,7 @@ function Browser({ projectId, threadId, onInsert }: Props) {
               scope={scope}
               onInsert={onInsert}
               jumpLine={jumpTarget?.path === selected ? jumpTarget.line : undefined}
+              jumpSeq={jumpTarget?.path === selected ? jumpTarget.seq : 0}
             />
           : <div className="wb-files-empty"><FileCode2 size={30} strokeWidth={1.4} />
             {zh ? "选择文件以预览内容" : "Select a file to preview"}</div>}

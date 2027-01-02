@@ -231,14 +231,46 @@ pub fn is_incompatible_legacy_db(conn: &Connection) -> OllieResult<bool> {
         return Ok(true);
     }
 
-    // Legacy databases may have a `schema_migrations` table with a different schema or without v1 `initial_schema`.
+    // Legacy databases may have a `schema_migrations` table with a different schema or without
+    // v1 `initial_schema`. Inspect column definitions explicitly and propagate real SQLite errors
+    // (such as SQLITE_BUSY / SQLITE_LOCKED) so transient contention can never archive a live DB.
+    let mut has_version = false;
+    let mut has_name = false;
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(schema_migrations)")
+            .map_err(|e| {
+                OllieError::Storage(format!("failed to inspect schema_migrations columns: {e}"))
+            })?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| {
+                OllieError::Storage(format!("failed to read schema_migrations columns: {e}"))
+            })?;
+        for col in rows {
+            let col = col.map_err(|e| {
+                OllieError::Storage(format!("failed to decode schema_migrations column: {e}"))
+            })?;
+            if col.eq_ignore_ascii_case("version") {
+                has_version = true;
+            } else if col.eq_ignore_ascii_case("name") {
+                has_name = true;
+            }
+        }
+    }
+    if !has_version || !has_name {
+        return Ok(true);
+    }
+
     let has_v1_marker: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 1 AND name = 'initial_schema')",
             [],
             |row| row.get::<_, i64>(0),
         )
-        .unwrap_or(0)
+        .map_err(|e| {
+            OllieError::Storage(format!("failed to inspect schema_migrations marker: {e}"))
+        })?
         != 0;
 
     Ok(!has_v1_marker)
@@ -628,6 +660,18 @@ CREATE TABLE IF NOT EXISTS thread_queue_control (
 );
 "#;
 
+const SCHEMA_V20_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_approvals_turn ON approvals(turn_id);
+CREATE INDEX IF NOT EXISTS idx_questions_turn ON questions(turn_id);
+CREATE INDEX IF NOT EXISTS idx_session_bindings_turn ON session_bindings(turn_id);
+CREATE INDEX IF NOT EXISTS idx_pending_messages_draft_project ON pending_messages(draft_project_id);
+CREATE INDEX IF NOT EXISTS idx_remote_requests_updated_at ON remote_requests(updated_at);
+DELETE FROM thread_queue_control
+WHERE NOT EXISTS (
+    SELECT 1 FROM threads WHERE threads.thread_id = thread_queue_control.thread_id
+);
+"#;
+
 /// Apply all pending schema migrations idempotently.
 pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
     conn.execute_batch(
@@ -661,6 +705,7 @@ pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
         (17, "prototype_restore", "ALTER TABLE prototype_revisions ADD COLUMN restored_from INTEGER", false),
         (18, "prototype_blobs", SCHEMA_V18_SQL, false),
         (19, "remote_control_and_queue_authority", SCHEMA_V19_SQL, false),
+        (20, "fk_indexes_and_remote_maintenance", SCHEMA_V20_SQL, false),
     ];
 
     for &(version, name, sql, disable_foreign_keys) in migrations {
@@ -1105,5 +1150,75 @@ fn v10_rebuilds_duplicate_and_stale_search_entries_from_v9_threads_and_turns() {
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].turn_id.as_deref(), Some("u"));
         }
+    }
+}
+
+#[test]
+fn is_incompatible_legacy_db_propagates_lock_errors_and_checks_columns() {
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    // Legacy DB with schema_migrations lacking version/name columns -> Ok(true).
+    let legacy_path = tmp.path().join("legacy.db");
+    {
+        let conn = Connection::open(&legacy_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied TEXT NOT NULL);",
+        )
+        .unwrap();
+        assert!(is_incompatible_legacy_db(&conn).unwrap());
+    }
+
+    // Live v1+ DB under an exclusive lock -> Err (never falsely Ok(true)!).
+    let live_path = tmp.path().join("live.db");
+    let store = crate::OllieStore::open(&live_path).unwrap();
+    drop(store);
+
+    let holder = Connection::open(&live_path).unwrap();
+    holder
+        .execute_batch(
+            "PRAGMA locking_mode = EXCLUSIVE;
+             BEGIN EXCLUSIVE;
+             INSERT OR REPLACE INTO settings (key, value_json, updated_at)
+             VALUES ('lock_probe', '{}', 'now');",
+        )
+        .unwrap();
+
+    let probe = Connection::open(&live_path).unwrap();
+    probe.execute_batch("PRAGMA busy_timeout = 0;").unwrap();
+    let res = is_incompatible_legacy_db(&probe);
+    assert!(
+        res.is_err(),
+        "locked live DB must return Err instead of Ok(true), got {res:?}"
+    );
+    holder
+        .execute_batch("ROLLBACK; PRAGMA locking_mode = NORMAL;")
+        .unwrap();
+    drop(holder);
+    assert!(!is_incompatible_legacy_db(&probe).unwrap());
+}
+
+#[test]
+fn v20_migration_creates_fk_and_maintenance_indexes_and_cleans_orphan_queue_control() {
+    let mut db = Connection::open_in_memory().unwrap();
+    apply_pragmas(&db).unwrap();
+    run_migrations(&mut db).unwrap();
+    // Idempotency check.
+    run_migrations(&mut db).unwrap();
+
+    for expected in [
+        "idx_approvals_turn",
+        "idx_questions_turn",
+        "idx_session_bindings_turn",
+        "idx_pending_messages_draft_project",
+        "idx_remote_requests_updated_at",
+    ] {
+        let exists: i64 = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                [expected],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1, "expected index {expected} to exist after v20");
     }
 }

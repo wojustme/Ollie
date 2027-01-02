@@ -49,6 +49,8 @@ pub use history::{SessionBinding, SnapshotRecord};
 pub use remote_control::{RemoteRequestReceipt, RemoteRequestRegistration};
 
 const SETTINGS_KEY: &str = "app_settings";
+const MAX_SEARCH_QUERY_BYTES: usize = 512;
+const MAX_SEARCH_FTS_TERMS: usize = 16;
 
 /// Atomic runtime state update for an existing thread.
 #[derive(Debug, Clone, Default)]
@@ -79,6 +81,9 @@ pub struct OllieStore {
     // Declared before `conn` so the read-only handle closes first on drop,
     // allowing the writer connection to checkpoint and clean up WAL sidecars.
     read_conn: Option<Mutex<Connection>>,
+    // Always acquire `blob_lock` strictly before `conn` to prevent deadlock and serialize
+    // content-addressed attachment blob creation with orphaned blob unlinking.
+    blob_lock: Mutex<()>,
     conn: Mutex<Connection>,
 }
 
@@ -93,6 +98,10 @@ impl OllieStore {
         }
         let mut conn = Connection::open(path)
             .map_err(|e| OllieError::Storage(format!("failed to open database {:?}: {e}", path)))?;
+        // Set busy_timeout BEFORE inspecting legacy schema state so transient startup lock
+        // contention waits cleanly instead of failing or falsely archiving a live database.
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+            .map_err(|e| OllieError::Storage(format!("failed to set SQLite busy_timeout: {e}")))?;
         if is_incompatible_legacy_db(&conn)? {
             drop(conn);
             let backup_path = archive_legacy_db_files(path)?;
@@ -121,6 +130,7 @@ impl OllieStore {
         debug!(?path, "opened OllieStore SQLite database");
         Ok(Self {
             read_conn: Some(Mutex::new(read_conn)),
+            blob_lock: Mutex::new(()),
             conn: Mutex::new(conn),
         })
     }
@@ -133,6 +143,7 @@ impl OllieStore {
         run_migrations(&mut conn)?;
         Ok(Self {
             read_conn: None,
+            blob_lock: Mutex::new(()),
             conn: Mutex::new(conn),
         })
     }
@@ -143,9 +154,16 @@ impl OllieStore {
         self.read_conn.as_ref().unwrap_or(&self.conn).lock()
     }
 
-    /// Run lightweight periodic SQLite maintenance (`PRAGMA optimize` and passive WAL checkpoint).
+    /// Run lightweight periodic SQLite maintenance (`remote_requests` pruning,
+    /// `PRAGMA optimize`, and passive WAL checkpoint).
     pub fn run_maintenance(&self) -> OllieResult<()> {
         let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM remote_requests
+             WHERE updated_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')",
+            [],
+        )
+        .map_err(storage_err)?;
         conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);")
             .map_err(storage_err)?;
         Ok(())
@@ -406,6 +424,12 @@ impl OllieStore {
                 ));
             }
         }
+        tx.execute(
+            "DELETE FROM thread_queue_control
+             WHERE thread_id IN (SELECT thread_id FROM threads WHERE project_id = ?1)",
+            params![project_id],
+        )
+        .map_err(storage_err)?;
         let affected = tx
             .execute(
                 "DELETE FROM projects WHERE project_id = ?1",
@@ -889,6 +913,11 @@ impl OllieStore {
         if affected == 0 {
             return Err(OllieError::NotFound(format!("thread {thread_id}")));
         }
+        tx.execute(
+            "DELETE FROM thread_queue_control WHERE thread_id = ?1",
+            params![thread_id],
+        )
+        .map_err(storage_err)?;
         prototypes::prune_unreferenced_prototype_blobs_tx(&tx)?;
         tx.commit().map_err(storage_err)?;
         Ok(())
@@ -1960,7 +1989,7 @@ impl OllieStore {
         agent_id: Option<&str>,
         archived: Option<bool>,
     ) -> OllieResult<Vec<SearchHit>> {
-        let trimmed = query.trim();
+        let trimmed = truncate_utf8_bytes(query.trim(), MAX_SEARCH_QUERY_BYTES).trim();
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
@@ -2315,20 +2344,35 @@ fn history_totals_tx(
     .map_err(storage_err)
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Convert arbitrary user search text into a safe FTS5 MATCH expression by splitting on
 /// non-alphanumeric punctuation and quoting every token with prefix matching.
 pub fn sanitize_fts_query(raw: &str) -> Option<String> {
+    let bounded = truncate_utf8_bytes(raw, MAX_SEARCH_QUERY_BYTES);
     let mut terms = Vec::new();
     let mut current = String::new();
 
-    for ch in raw.chars() {
+    for ch in bounded.chars() {
         if ch.is_alphanumeric() || ch == '_' {
             current.push(ch);
         } else if !current.is_empty() {
             terms.push(std::mem::take(&mut current));
+            if terms.len() >= MAX_SEARCH_FTS_TERMS {
+                break;
+            }
         }
     }
-    if !current.is_empty() {
+    if !current.is_empty() && terms.len() < MAX_SEARCH_FTS_TERMS {
         terms.push(current);
     }
 
@@ -4425,5 +4469,133 @@ mod tests {
         running_turn.status = TurnStatus::Running;
         store.create_turn(&running_turn).unwrap();
         assert!(store.move_thread(&thread.thread_id, None, None).is_err());
+    }
+
+    #[test]
+    fn open_waits_for_transient_exclusive_lock_without_archiving_live_db() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("ollie.db");
+        let store = OllieStore::open(&path).unwrap();
+        let thread = store
+            .create_thread(CreateThreadInput {
+                title: Some("Survives Lock".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(store);
+
+        let holder = Connection::open(&path).unwrap();
+        holder
+            .execute_batch(
+                "PRAGMA locking_mode = EXCLUSIVE;
+                 BEGIN EXCLUSIVE;
+                 INSERT OR REPLACE INTO settings (key, value_json, updated_at)
+                 VALUES ('lock_probe', '{}', 'now');",
+            )
+            .unwrap();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            holder
+                .execute_batch("ROLLBACK; PRAGMA locking_mode = NORMAL;")
+                .unwrap();
+            drop(holder);
+        });
+
+        let reopened = OllieStore::open(&path).unwrap();
+        handle.join().unwrap();
+        assert_eq!(
+            reopened.get_thread(&thread.thread_id).unwrap().title,
+            "Survives Lock"
+        );
+        let backups: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".legacy-"))
+            .collect();
+        assert!(backups.is_empty(), "live DB must not be archived");
+    }
+
+    #[test]
+    fn delete_thread_and_project_clean_thread_queue_control_and_maintenance_prunes_old_requests() {
+        let store = OllieStore::open_in_memory().unwrap();
+        let proj = sample_project(&store);
+        let t_proj = store
+            .create_thread(CreateThreadInput {
+                project_id: Some(proj.project_id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let t_direct = store.create_thread(CreateThreadInput::default()).unwrap();
+
+        store
+            .set_thread_queue_paused(&t_proj.thread_id, true, None)
+            .unwrap();
+        store
+            .set_thread_queue_paused(&t_direct.thread_id, true, None)
+            .unwrap();
+
+        let count_qc = |tid: &str| -> i64 {
+            store
+                .read_conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM thread_queue_control WHERE thread_id = ?1",
+                    [tid],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(count_qc(&t_proj.thread_id), 1);
+        assert_eq!(count_qc(&t_direct.thread_id), 1);
+
+        store.delete_thread(&t_direct.thread_id).unwrap();
+        assert_eq!(count_qc(&t_direct.thread_id), 0);
+        assert_eq!(count_qc(&t_proj.thread_id), 1);
+
+        store.delete_project(&proj.project_id).unwrap();
+        assert_eq!(count_qc(&t_proj.thread_id), 0);
+
+        // Insert one stale (>7d) and one fresh remote_request, then run maintenance.
+        store
+            .register_remote_request("req_old", "dev1", "messages.send", None, "h1")
+            .unwrap();
+        store
+            .register_remote_request("req_new", "dev1", "messages.send", None, "h2")
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .execute(
+                "UPDATE remote_requests SET updated_at = '2020-01-01T00:00:00.000Z' WHERE request_id = 'req_old'",
+                [],
+            )
+            .unwrap();
+
+        store.run_maintenance().unwrap();
+        assert!(store.get_remote_request("req_old").unwrap().is_none());
+        assert!(store.get_remote_request("req_new").unwrap().is_some());
+    }
+
+    #[test]
+    fn search_query_caps_byte_length_and_fts_term_count_without_panicking() {
+        let many_terms = (0..32)
+            .map(|i| format!("term{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let fts = sanitize_fts_query(&many_terms).unwrap();
+        assert_eq!(fts.split_whitespace().count(), MAX_SEARCH_FTS_TERMS);
+
+        // Multi-byte UTF-8 query > 512 bytes must truncate cleanly on a char boundary.
+        let long_cjk = "中文搜索测试".repeat(100);
+        assert!(long_cjk.len() > MAX_SEARCH_QUERY_BYTES);
+        let store = OllieStore::open_in_memory().unwrap();
+        let thread = store
+            .create_thread(CreateThreadInput {
+                title: Some(long_cjk.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let hits = store.search_threads(&long_cjk, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].thread_id, thread.thread_id);
     }
 }

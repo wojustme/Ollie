@@ -984,7 +984,7 @@ pub async fn read_workbench_log(
 }
 
 #[tauri::command]
-pub fn stop_workbench_task(
+pub async fn stop_workbench_task(
     window: WebviewWindow,
     runner: State<'_, TaskRunner>,
     project_id: String,
@@ -992,10 +992,30 @@ pub fn stop_workbench_task(
     task_id: String,
 ) -> Result<(), IpcError> {
     main_window(&window)?;
-    runner
-        .find(&project_id, thread_id.as_deref(), &task_id)?
-        .lock()
-        .stop()
+    let state = runner.find(&project_id, thread_id.as_deref(), &task_id)?;
+    let pid = {
+        let mut run = state.lock();
+        if run.task.status != Status::Running {
+            return Ok(());
+        }
+        let Some(pid) = run.pid else {
+            return Ok(());
+        };
+        run.task.status = Status::Stopping;
+        run.task.ports.clear();
+        pid
+    };
+    let res = tokio::task::spawn_blocking(move || terminate_group(pid))
+        .await
+        .map_err(IpcError::internal)?;
+    if let Err(err) = res {
+        let mut run = state.lock();
+        if run.task.status == Status::Stopping && run.pid == Some(pid) {
+            run.task.status = Status::Running;
+        }
+        return Err(IpcError::internal(err));
+    }
+    Ok(())
 }
 
 #[tauri::command]

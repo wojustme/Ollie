@@ -37,50 +37,87 @@ fn ws_accept_key(client_key: &str) -> String {
     STANDARD.encode(ctx.finish().as_ref())
 }
 
-async fn read_http_headers<S: AsyncRead + Unpin>(stream: &mut S) -> Result<String, WsError> {
-    let mut buf = Vec::with_capacity(512);
-    let mut byte = [0u8; 1];
-    while buf.len() < MAX_HTTP_HEADER_BYTES {
-        let n = stream.read(&mut byte).await?;
+async fn read_http_headers<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<(String, Vec<u8>), WsError> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let mut search_from = 0usize;
+    loop {
+        let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            return Err(WsError::Protocol("HTTP upgrade headers exceeded 8 KiB".into()));
+        }
+        let max_read = chunk.len().min(remaining);
+        let n = match stream.read(&mut chunk[..max_read]).await {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(WsError::Io(e)),
+        };
         if n == 0 {
             return Err(WsError::Closed);
         }
-        buf.push(byte[0]);
-        if buf.ends_with(b"\r\n\r\n") {
-            return String::from_utf8(buf)
-                .map_err(|_| WsError::Protocol("non-UTF8 HTTP upgrade headers".into()));
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf[search_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            let end = search_from + pos + 4;
+            let leftover = buf.split_off(end);
+            let headers = String::from_utf8(buf)
+                .map_err(|_| WsError::Protocol("non-UTF8 HTTP upgrade headers".into()))?;
+            return Ok((headers, leftover));
         }
+        search_from = buf.len().saturating_sub(3);
     }
-    Err(WsError::Protocol("HTTP upgrade headers exceeded 8 KiB".into()))
 }
 
 /// Perform server-side RFC 6455 HTTP/1.1 WebSocket upgrade.
 pub async fn accept_ws<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
 ) -> Result<WsStream<S>, WsError> {
-    let headers = read_http_headers(&mut stream).await?;
+    let (headers, leftover) = read_http_headers(&mut stream).await?;
     let mut lines = headers.lines();
     let request_line = lines
         .next()
         .ok_or_else(|| WsError::Protocol("missing HTTP request line".into()))?;
-    if !request_line.starts_with("GET ") {
-        return Err(WsError::Protocol("WebSocket upgrade requires GET".into()));
+    let mut parts = request_line.split_ascii_whitespace();
+    let method = parts.next();
+    let path = parts.next();
+    let version = parts.next();
+    if method != Some("GET")
+        || path != Some("/ollie-control")
+        || version != Some("HTTP/1.1")
+        || parts.next().is_some()
+    {
+        return Err(WsError::Protocol(
+            "WebSocket upgrade requires GET /ollie-control HTTP/1.1".into(),
+        ));
     }
 
     let mut ws_key: Option<String> = None;
+    let mut ws_version_ok = false;
     let mut has_upgrade = false;
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
             let name_l = name.trim().to_ascii_lowercase();
             let val_t = val.trim();
-            if name_l == "sec-websocket-key" {
+            if name_l == "sec-websocket-key" && !val_t.is_empty() {
                 ws_key = Some(val_t.to_owned());
+            } else if name_l == "sec-websocket-version" && val_t == "13" {
+                ws_version_ok = true;
             } else if name_l == "upgrade" && val_t.eq_ignore_ascii_case("websocket") {
                 has_upgrade = true;
+            } else if name_l == "origin" && !val_t.is_empty() {
+                return Err(WsError::Protocol(
+                    "cross-origin WebSocket connections are rejected".into(),
+                ));
             }
         }
     }
     let key = ws_key.ok_or_else(|| WsError::Protocol("missing Sec-WebSocket-Key".into()))?;
+    if !ws_version_ok {
+        return Err(WsError::Protocol(
+            "missing or unsupported Sec-WebSocket-Version (expected 13)".into(),
+        ));
+    }
     if !has_upgrade {
         return Err(WsError::Protocol("missing Upgrade: websocket header".into()));
     }
@@ -97,7 +134,7 @@ pub async fn accept_ws<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(WsStream {
         stream,
         is_client: false,
-        read_buf: Vec::with_capacity(4096),
+        read_buf: leftover,
         assembled: Vec::new(),
         reading_fragments: false,
         pending_pong: None,
@@ -127,7 +164,7 @@ pub async fn connect_ws<S: AsyncRead + AsyncWrite + Unpin>(
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
 
-    let headers = read_http_headers(&mut stream).await?;
+    let (headers, leftover) = read_http_headers(&mut stream).await?;
     let mut lines = headers.lines();
     let status = lines
         .next()
@@ -151,7 +188,7 @@ pub async fn connect_ws<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(WsStream {
         stream,
         is_client: true,
-        read_buf: Vec::with_capacity(4096),
+        read_buf: leftover,
         assembled: Vec::new(),
         reading_fragments: false,
         pending_pong: None,
@@ -236,7 +273,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         Ok(())
     }
 
-    fn try_parse_frame(&mut self) -> Result<Option<(bool, u8, Vec<u8>)>, WsError> {
+    fn try_parse_frame(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<Option<(bool, u8, Vec<u8>)>, WsError> {
         if self.read_buf.len() < 2 {
             return Ok(None);
         }
@@ -253,10 +293,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
             return Err(WsError::Protocol("server frame must not be masked".into()));
         }
 
+        // RFC 6455 Section 5.5: control frames MUST NOT be fragmented and MUST have payload <= 125.
+        let is_control = (opcode & 0x08) != 0;
+        if is_control && !fin {
+            return Err(WsError::Protocol(
+                "control frame must not be fragmented".into(),
+            ));
+        }
+
         let mut offset = 2usize;
         let payload_len: usize = match len_code {
             0..=125 => len_code as usize,
             126 => {
+                if is_control {
+                    return Err(WsError::Protocol(
+                        "control frame payload exceeds 125 bytes".into(),
+                    ));
+                }
                 if self.read_buf.len() < offset + 2 {
                     return Ok(None);
                 }
@@ -266,6 +319,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
                 val
             }
             127 => {
+                if is_control {
+                    return Err(WsError::Protocol(
+                        "control frame payload exceeds 125 bytes".into(),
+                    ));
+                }
                 if self.read_buf.len() < offset + 8 {
                     return Ok(None);
                 }
@@ -278,7 +336,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
             _ => unreachable!(),
         };
 
-        if self.assembled.len().saturating_add(payload_len) > MAX_WS_BINARY_BYTES {
+        if !is_control && self.assembled.len().saturating_add(payload_len) > max_bytes {
             return Err(WsError::Protocol(
                 "incoming WebSocket message too large".into(),
             ));
@@ -320,14 +378,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         Ok(Some((fin, opcode, data)))
     }
 
-    /// Read the next complete binary WebSocket message, transparently handling Ping/Pong/Close.
+    /// Read the next complete binary WebSocket message with an explicit maximum byte cap
+    /// (used for tight pre-auth Noise handshake limits).
     ///
     /// **Cancel-safe**: the only `.await` point is a single `AsyncReadExt::read` into a local
     /// buffer whose bytes are immediately appended to `self.read_buf`. Dropping this future inside
     /// `tokio::select!` never discards partially read frame bytes or corrupts the stream.
-    pub async fn read_binary(&mut self) -> Result<Vec<u8>, WsError> {
+    pub async fn read_binary_limited(&mut self, max_bytes: usize) -> Result<Vec<u8>, WsError> {
+        let limit = max_bytes.min(MAX_WS_BINARY_BYTES);
         loop {
-            while let Some((fin, opcode, data)) = self.try_parse_frame()? {
+            while let Some((fin, opcode, data)) = self.try_parse_frame(limit)? {
                 match opcode {
                     0x08 => return Err(WsError::Closed),
                     0x09 => {
@@ -376,6 +436,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
             }
             self.read_buf.extend_from_slice(&chunk[..n]);
         }
+    }
+
+    /// Read the next complete binary WebSocket message, transparently handling Ping/Pong/Close.
+    pub async fn read_binary(&mut self) -> Result<Vec<u8>, WsError> {
+        self.read_binary_limited(MAX_WS_BINARY_BYTES).await
     }
 }
 
@@ -608,5 +673,105 @@ mod tests {
         ws.stream.flush().await.unwrap();
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn accept_ws_rejects_origin_wrong_version_and_wrong_path() {
+        let cases = [
+            // Browser cross-origin request with Origin header
+            "GET /ollie-control HTTP/1.1\r\n\
+             Host: 127.0.0.1:51820\r\n\
+             Origin: https://evil.example\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n",
+            // Wrong Sec-WebSocket-Version
+            "GET /ollie-control HTTP/1.1\r\n\
+             Host: 127.0.0.1:51820\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 8\r\n\r\n",
+            // Wrong path
+            "GET /wrong-path HTTP/1.1\r\n\
+             Host: 127.0.0.1:51820\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n",
+        ];
+        for raw_req in cases {
+            let (mut client, server) = tokio::io::duplex(4096);
+            client.write_all(raw_req.as_bytes()).await.unwrap();
+            client.flush().await.unwrap();
+            let err = accept_ws(server).await.err().expect("must reject upgrade");
+            assert!(matches!(err, WsError::Protocol(_)), "unexpected error: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_and_fragmented_control_frames_and_enforces_read_binary_limited() {
+        // 1. Oversized control frame (Ping len = 126 via extended 16-bit length)
+        let (mut client, server) = tokio::io::duplex(4096);
+        let srv_task = tokio::spawn(async move {
+            let mut ws = accept_ws(server).await.unwrap();
+            ws.read_binary().await
+        });
+        let ws = connect_ws(&mut client, "127.0.0.1:1").await.unwrap();
+        let mask = [1u8, 2, 3, 4];
+        let mut bad_ping = vec![0x89, 0x80 | 126, 0x00, 126];
+        bad_ping.extend_from_slice(&mask);
+        bad_ping.extend(std::iter::repeat_n(0xAA, 126));
+        ws.stream.write_all(&bad_ping).await.unwrap();
+        ws.stream.flush().await.unwrap();
+        assert!(matches!(srv_task.await.unwrap(), Err(WsError::Protocol(_))));
+
+        // 2. Fragmented control frame (FIN=0, opcode=0x09)
+        let (mut client, server) = tokio::io::duplex(4096);
+        let srv_task = tokio::spawn(async move {
+            let mut ws = accept_ws(server).await.unwrap();
+            ws.read_binary().await
+        });
+        let ws = connect_ws(&mut client, "127.0.0.1:1").await.unwrap();
+        let frag_ping = [0x09, 0x80 | 4, 1, 2, 3, 4, 0, 0, 0, 0];
+        ws.stream.write_all(&frag_ping).await.unwrap();
+        ws.stream.flush().await.unwrap();
+        assert!(matches!(srv_task.await.unwrap(), Err(WsError::Protocol(_))));
+
+        // 3. read_binary_limited rejects oversized pre-auth payloads
+        let (mut client, server) = tokio::io::duplex(8192);
+        let srv_task = tokio::spawn(async move {
+            let mut ws = accept_ws(server).await.unwrap();
+            ws.read_binary_limited(64).await
+        });
+        let mut ws = connect_ws(&mut client, "127.0.0.1:1").await.unwrap();
+        ws.write_binary(&[0x55u8; 65]).await.unwrap();
+        assert!(matches!(srv_task.await.unwrap(), Err(WsError::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn chunked_header_reader_preserves_pipelined_ws_frame_bytes() {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let mut req = b"GET /ollie-control HTTP/1.1\r\n\
+            Host: 127.0.0.1:1\r\n\
+            Upgrade: websocket\r\n\
+            Connection: Upgrade\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Version: 13\r\n\r\n"
+            .to_vec();
+        // Pipeline a masked binary frame "abc" immediately after HTTP headers in the same write!
+        let mask = [0x11, 0x22, 0x33, 0x44];
+        req.extend_from_slice(&[0x82, 0x80 | 3]);
+        req.extend_from_slice(&mask);
+        for (i, b) in b"abc".iter().enumerate() {
+            req.push(b ^ mask[i & 3]);
+        }
+        client.write_all(&req).await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut ws = accept_ws(server).await.unwrap();
+        let msg = ws.read_binary_limited(64).await.unwrap();
+        assert_eq!(msg, b"abc");
     }
 }

@@ -26,7 +26,11 @@ pub(crate) async fn staged_worktree_tree(root: &Path) -> WorkspaceResult<(String
         .ok_or_else(|| WorkspaceError::NotAGitRepo(root.into()))?;
     let tmp = tempfile::tempdir_in(&info.git_dir)?;
     let copy = tmp.path().join("index");
-    tokio::fs::copy(info.git_dir.join("index"), &copy).await?;
+    match tokio::fs::copy(info.git_dir.join("index"), &copy).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
     let env = [("GIT_INDEX_FILE", copy.into_os_string())];
     let write_tree = || async {
         run_git_with_env(root, &["write-tree"], &env, false, false)
@@ -532,4 +536,31 @@ pub async fn land_worktree(
         merged_commit: commit,
         files_changed: selected.len() as u32,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn staged_worktree_tree_succeeds_on_unborn_repo_without_git_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "--template="]).await.unwrap();
+        let git_index = root.join(".git").join("index");
+        assert!(!git_index.exists(), "fresh git init should not have .git/index");
+
+        tokio::fs::write(root.join("hello.txt"), "world\n")
+            .await
+            .unwrap();
+
+        let (index_tree, worktree_tree) = staged_worktree_tree(root).await.unwrap();
+        assert!(is_object_id(&index_tree));
+        assert!(is_object_id(&worktree_tree));
+        assert_ne!(index_tree, worktree_tree);
+        assert!(
+            !git_index.exists(),
+            "staging into temp index must not create .git/index"
+        );
+    }
 }

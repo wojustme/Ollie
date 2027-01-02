@@ -81,12 +81,14 @@ async fn execute(
         return Err(CANCELLED);
     }
     if let Some(url) = http_url {
-        let mut client = http::HttpClient::initialize(url, &server.env, timeout).await?;
         return tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(CANCELLED),
             _ = tokio::time::sleep(timeout) => Err(TIMEOUT_ERROR),
-            result = exchange_http(&mut client, server, tool, arguments) => result,
+            result = async {
+                let mut client = http::HttpClient::initialize(url, &server.env, timeout).await?;
+                exchange_http(&mut client, server, tool, arguments).await
+            } => result,
         };
     }
     let (mut child, group) = process::spawn(server, cwd)?;

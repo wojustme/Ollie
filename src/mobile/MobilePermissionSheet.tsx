@@ -76,6 +76,8 @@ export const MobilePermissionSheet: React.FC<MobilePermissionSheetProps> = ({
                 try {
                   await onChangeMode(mode);
                   onClose();
+                } catch {
+                  // Parent notifies errors; keep sheet open without unhandled rejection.
                 } finally {
                   setSaving(false);
                 }

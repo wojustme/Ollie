@@ -388,3 +388,119 @@ test("remote queue_updated and turn_steered events sync live into desktop messag
   });
   assert.equal(f.store.getState().messageQueues[id], undefined);
 });
+
+test("startDraftThread preserves liveTrajectoryByTurn and trajectoryVersionByThread for background threads", async (t) => {
+  const f = await ready(t);
+  f.emit({ type: "turn_started", turn: record("running", "turn-bg-1", 1) });
+  f.emit({
+    type: "turn_delta",
+    threadId: id,
+    turnId: "turn-bg-1",
+    textDelta: "streaming in background",
+    reasoningDelta: null,
+  });
+  f.emit({ type: "turn_finished", turn: record("completed", "turn-bg-0", 0) });
+  const beforeLive = f.store.getState().liveTrajectoryByTurn["turn-bg-1"];
+  const beforeVer = f.store.getState().trajectoryVersionByThread[id];
+  assert.ok(Array.isArray(beforeLive) && beforeLive.length > 0);
+  assert.ok(beforeVer >= 1);
+
+  f.store.actions.startDraftThread(null);
+  assert.equal(f.store.getState().activeThreadId, null);
+  assert.ok(f.store.getState().draftThread);
+  assert.deepEqual(f.store.getState().liveTrajectoryByTurn["turn-bg-1"], beforeLive);
+  assert.equal(f.store.getState().trajectoryVersionByThread[id], beforeVer);
+});
+
+test("thread deletion, turn_save_failed, and applyRecovery clean up trajectory, prototype, and gate state", async (t) => {
+  const recovered = { ...fixtures.thread, historyEpoch: fixtures.thread.historyEpoch + 1 };
+  const f = await ready(t, {
+    applyRecovery: async () => recovered,
+    listTurnsPage: async () => [record("completed", "turn-1", 1)],
+  });
+  const forgotten = [];
+  const unsubForget = f.store.subscribeForgetThreads((ids) => forgotten.push([...ids]));
+  t.after(unsubForget);
+
+  // Start two turns and accumulate live trajectory, prototype revision, approval & question
+  f.emit({ type: "turn_started", turn: record("running", "turn-1", 1) });
+  f.emit({ type: "turn_finished", turn: record("completed", "turn-1", 1) });
+  f.emit({ type: "turn_started", turn: record("running", "turn-2", 2) });
+  f.emit({ type: "turn_delta", threadId: id, turnId: "turn-2", textDelta: "hi", reasoningDelta: null });
+  assert.ok("turn-2" in f.store.getState().liveTrajectoryByTurn);
+
+  // turn_save_failed clears liveTrajectoryByTurn for that turn
+  f.emit({
+    type: "turn_save_failed",
+    failure: { turn: record("completed", "turn-2", 2), error: "disk full" },
+  });
+  assert.equal(f.store.getState().liveTrajectoryByTurn["turn-2"], undefined);
+
+  // applyRecovery prunes leftover liveTrajectoryByTurn entries for removed turns (seq > target.seq)
+  f.emit({ type: "turn_started", turn: record("running", "turn-orphan", 2) });
+  f.emit({ type: "turn_delta", threadId: id, turnId: "turn-orphan", textDelta: "orphan", reasoningDelta: null });
+  f.emit({ type: "turn_started", turn: record("running", "turn-3", 3) });
+  f.emit({ type: "turn_finished", turn: record("completed", "turn-3", 3) });
+  f.emit({ type: "thread_updated", thread: { ...fixtures.thread, status: "idle" } });
+  assert.ok("turn-orphan" in f.store.getState().liveTrajectoryByTurn);
+  await f.store.actions.applyRecovery({ threadId: id, target: { kind: "turn", seq: 1 }, token: "tok" });
+  assert.equal(f.store.getState().turnsByThread[id].every((turn) => turn.seq <= 1), true);
+  assert.equal(f.store.getState().liveTrajectoryByTurn["turn-orphan"], undefined);
+
+  // Populate liveTrajectory, prototypeRevision, approval, question on thread `id`, plus another thread
+  f.emit({ type: "turn_started", turn: record("running", "turn-live-del", 2) });
+  f.emit({ type: "turn_delta", threadId: id, turnId: "turn-live-del", textDelta: "x", reasoningDelta: null });
+  f.emit({ type: "prototype_changed", threadId: id });
+  f.emit({
+    type: "approval_requested",
+    approval: {
+      approvalId: "appr_del",
+      threadId: id,
+      turnId: "turn-live-del",
+      agentId: "codex",
+      toolName: "Bash",
+      riskLevel: "low",
+      summary: "run",
+      detail: {},
+      status: "pending",
+      createdAt: "2026-01-01T00:00:00Z",
+    },
+  });
+  f.emit({
+    type: "approval_requested",
+    approval: {
+      approvalId: "appr_keep",
+      threadId: "thr_other",
+      turnId: "turn_other",
+      agentId: "codex",
+      toolName: "Bash",
+      riskLevel: "low",
+      summary: "keep",
+      detail: {},
+      status: "pending",
+      createdAt: "2026-01-01T00:00:00Z",
+    },
+  });
+  f.emit({
+    type: "question_requested",
+    question: {
+      questionId: "q_del",
+      threadId: id,
+      turnId: "turn-live-del",
+      agentId: "codex",
+      prompt: "?",
+      options: [],
+      status: "pending",
+      createdAt: "2026-01-01T00:00:00Z",
+    },
+  });
+
+  f.emit({ type: "thread_deleted", threadId: id });
+  const after = f.store.getState();
+  assert.equal(after.liveTrajectoryByTurn["turn-live-del"], undefined);
+  assert.equal(after.trajectoryVersionByThread[id], undefined);
+  assert.equal(after.prototypeRevisionByThread[id], undefined);
+  assert.deepEqual(after.pendingApprovals.map((a) => a.approvalId), ["appr_keep"]);
+  assert.deepEqual(after.pendingQuestions, []);
+  assert.deepEqual(forgotten, [[id]]);
+});

@@ -1,7 +1,12 @@
 import {
   clampExecutionMode,
   configuredTurnModelId,
+  getEffortsForModel,
+  getModelsForAgent,
+  getSelectableAgents,
+  getSpeedsForModel,
   supportsQueuedSteering,
+  type SelectableAgentItem,
 } from "../utils/agents.ts";
 import type {
   AgentDoctorItem,
@@ -25,7 +30,7 @@ import type {
   ToolCallRecord,
   TurnRecord,
 } from "../ipc/types.ts";
-import type { LlmConfig } from "../ipc/generated.ts";
+import type { LlmConfig, LlmModel, LlmProvider } from "../ipc/generated.ts";
 
 export const EXECUTION_MODE_ORDER: readonly AgentExecutionMode[] = [
   "plan",
@@ -279,6 +284,8 @@ export interface StreamingDeltaBuffer {
   discardOtherTurns(threadId: string, keepTurnId: string): void;
   /** Discard all buffered deltas for a deleted thread. */
   discardThread(threadId: string): void;
+  /** Cancel any scheduled frame and drop all buffered deltas without disposing the buffer. */
+  clear(): void;
   /** Cancel any scheduled frame and optionally flush pending deltas (call on unmount). */
   dispose(flushPending?: boolean): void;
   /** True when at least one turn has un-flushed deltas queued. */
@@ -421,6 +428,219 @@ export function applyMobileTheme(pref: MobileThemePreference): "dark" | "light" 
 /** Two-layer readiness gate: write controls remain disabled until link + snapshot converge. */
 export function canWriteToDesktop(conn: MobileConnectionState): boolean {
   return conn.linkReady && conn.controlReady && conn.phase === "ready";
+}
+
+/**
+ * Determine whether the Pairing / SAS confirmation view must be shown.
+ * Always prioritizes active revocation or SAS pairing handshakes even if an old snapshot exists,
+ * preventing stale host data from masking device revocation or deep-link re-pairing.
+ */
+export function shouldShowPairingScreen(
+  conn: MobileConnectionState,
+  snapshot: RemoteBootstrapSnapshot | null
+): boolean {
+  if (
+    conn.phase === "revoked" ||
+    conn.phase === "pairing_pending" ||
+    Boolean(conn.sasCode)
+  ) {
+    return true;
+  }
+  if (!snapshot) {
+    return (
+      conn.phase === "unpaired" ||
+      conn.phase === "offline" ||
+      conn.phase === "connecting"
+    );
+  }
+  return false;
+}
+
+/**
+ * Merge a queue update while ignoring stale lower revisions (unless `force` is set by a fresh
+ * bootstrap snapshot). Preserves array reference when ignored.
+ */
+export function mergeQueueState(
+  queues: readonly ThreadQueueState[],
+  next: ThreadQueueState,
+  opts?: { force?: boolean }
+): ThreadQueueState[] {
+  const existing = queues.find((q) => q.threadId === next.threadId);
+  if (!opts?.force && existing && next.revision < existing.revision) {
+    return queues as ThreadQueueState[];
+  }
+  return [...queues.filter((q) => q.threadId !== next.threadId), next];
+}
+
+/**
+ * Safely roll back an optimistic queue mutation (e.g. reorder failure) without clobbering a newer
+ * `queue_updated` revision that arrived concurrently over WebSocket.
+ */
+export function rollbackQueueState(
+  queues: readonly ThreadQueueState[],
+  previousQueue: ThreadQueueState
+): { queues: ThreadQueueState[]; rolledBack: boolean; conflicted: boolean } {
+  const current = queues.find((q) => q.threadId === previousQueue.threadId);
+  if (current && current.revision > previousQueue.revision) {
+    return { queues: queues as ThreadQueueState[], rolledBack: false, conflicted: true };
+  }
+  return {
+    queues: [...queues.filter((q) => q.threadId !== previousQueue.threadId), previousQueue],
+    rolledBack: true,
+    conflicted: false,
+  };
+}
+
+/** Client-side cap matching Desktop (~10 MiB raw so Base64 JSON stays well under 16 MiB Noise frame). */
+export const MOBILE_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+/** Validate an image file prior to reading/Base64-encoding. Returns an error message or `null`. */
+export function validateMobileImageUpload(file: { size: number; name?: string }): string | null {
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    return "图片文件为空，无法上传。";
+  }
+  if (file.size > MOBILE_MAX_IMAGE_BYTES) {
+    const mb = (file.size / (1024 * 1024)).toFixed(1);
+    return `图片过大（${mb} MB），单张图片不能超过 10 MB。`;
+  }
+  return null;
+}
+
+export const MOBILE_MAX_INACTIVE_TURNS_THREADS = 12;
+export const MOBILE_MAX_INACTIVE_DIFF_THREADS = 6;
+
+/** Move `threadId` to the most-recently-used tail of `order`. */
+export function touchLruThread(order: readonly string[], threadId: string): string[] {
+  if (!threadId) return order.slice();
+  const next = order.filter((id) => id !== threadId);
+  next.push(threadId);
+  return next;
+}
+
+/**
+ * Evict oldest inactive thread entries from a cache map so memory stays bounded under iOS WKWebView
+ * Jetsam limits. Always preserves `activeThreadId` and up to `maxInactive` most-recently-used others.
+ */
+export function pruneThreadCacheLru<T>(
+  cache: Record<string, T>,
+  lruOrder: readonly string[],
+  activeThreadId: string | null,
+  maxInactive: number
+): { cache: Record<string, T>; lruOrder: string[]; evicted: string[] } {
+  const keys = Object.keys(cache);
+  if (keys.length === 0) {
+    return { cache, lruOrder: [], evicted: [] };
+  }
+  const present = new Set(keys);
+  const normalizedOrder: string[] = [];
+  const seen = new Set<string>();
+  for (const id of lruOrder) {
+    if (present.has(id) && !seen.has(id)) {
+      normalizedOrder.push(id);
+      seen.add(id);
+    }
+  }
+  for (const id of keys) {
+    if (!seen.has(id)) {
+      normalizedOrder.push(id);
+      seen.add(id);
+    }
+  }
+
+  const inactive = normalizedOrder.filter((id) => id !== activeThreadId);
+  const limit = Math.max(0, maxInactive);
+  if (inactive.length <= limit) {
+    return { cache, lruOrder: normalizedOrder, evicted: [] };
+  }
+
+  const toEvict = inactive.slice(0, inactive.length - limit);
+  const evictSet = new Set(toEvict);
+  const nextCache: Record<string, T> = {};
+  for (const id of keys) {
+    if (!evictSet.has(id)) {
+      nextCache[id] = cache[id]!;
+    }
+  }
+  const nextOrder = normalizedOrder.filter((id) => !evictSet.has(id));
+  return { cache: nextCache, lruOrder: nextOrder, evicted: toEvict };
+}
+
+/**
+ * Decide whether PIN pairing should retry the next discovered LAN endpoint on error.
+ * Auth / PIN / identity / rate-limit rejections stop immediately instead of burning PIN retries.
+ */
+export function shouldRetryPinEndpointOnError(err: unknown): boolean {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === "string"
+        ? err
+        : err && typeof err === "object" && "message" in err
+          ? String((err as { message?: unknown }).message ?? "")
+          : String(err ?? "");
+  const codeMatch = raw.match(/\[([a-z_]+)\]/i);
+  const code = codeMatch?.[1]?.toLowerCase() ?? "";
+  if (
+    code === "unauthorized" ||
+    code === "forbidden" ||
+    code === "invalid_input" ||
+    code === "identity_changed" ||
+    code === "invalid_pin" ||
+    code === "rate_limited" ||
+    code === "expired"
+  ) {
+    return false;
+  }
+  if (/invalid\s+pin|wrong\s+pin|pin.*expired|配对码.*错误|配对码.*过期|公钥认证失败|权限不足/i.test(raw)) {
+    return false;
+  }
+  return true;
+}
+
+export const MOBILE_MAX_PATCH_LINES = 1200;
+
+/** Split a unified diff patch with explicit truncation detection past `maxLines`. */
+export function slicePatchForDisplay(
+  patch: string,
+  maxLines = MOBILE_MAX_PATCH_LINES
+): { lines: string[]; truncated: boolean } {
+  if (!patch) return { lines: [], truncated: false };
+  const parts = patch.split("\n", maxLines + 1);
+  if (parts.length > maxLines) {
+    return { lines: parts.slice(0, maxLines), truncated: true };
+  }
+  return { lines: parts, truncated: false };
+}
+
+/**
+ * Resolve the isolated `ollie-prototype://` runner URL for Mobile prototype previews.
+ * Never returns `srcDoc` or app-origin HTML.
+ */
+export function resolveMobilePrototypeFrameUrl(opts: {
+  isTauri: boolean;
+  convertFileSrc?: (filePath: string, protocol?: string) => string;
+  userAgent?: string;
+  baseHref?: string;
+}): string {
+  if (opts.isTauri) {
+    if (typeof opts.convertFileSrc === "function") {
+      try {
+        const resolved = opts.convertFileSrc("frame", "ollie-prototype");
+        if (resolved) return resolved;
+      } catch {
+        // fall through to deterministic platform custom-scheme URL
+      }
+    }
+    const ua = opts.userAgent ?? (typeof navigator !== "undefined" ? navigator.userAgent : "");
+    const useHttpScheme = /android|windows/i.test(ua);
+    return useHttpScheme
+      ? "http://ollie-prototype.localhost/frame"
+      : "ollie-prototype://localhost/frame";
+  }
+  const base =
+    opts.baseHref ??
+    (typeof window !== "undefined" ? window.location.href : "http://localhost/");
+  return new URL("/prototype-frame.html", base).href;
 }
 
 /** Ignore stale events or state callbacks emitted by superseded connection generations. */
@@ -607,9 +827,10 @@ export function applyControlEvent(
       break;
     }
     case "queue_updated": {
-      const queues = next.queues.filter((q) => q.threadId !== p.queue.threadId);
-      queues.push(p.queue);
-      next = { ...next, queues };
+      const queues = mergeQueueState(next.queues, p.queue);
+      if (queues !== next.queues) {
+        next = { ...next, queues };
+      }
       break;
     }
     case "ssh_status_changed": {
@@ -1463,12 +1684,16 @@ export function createStreamingDeltaBuffer(
     }
   }
 
+  function clear() {
+    clearScheduledFrame();
+    pending.clear();
+  }
+
   function dispose(flushPending = false) {
     if (flushPending) {
       flush();
     } else {
-      clearScheduledFrame();
-      pending.clear();
+      clear();
     }
     disposed = true;
   }
@@ -1480,6 +1705,7 @@ export function createStreamingDeltaBuffer(
     discardTurn,
     discardOtherTurns,
     discardThread,
+    clear,
     dispose,
     hasPending: () => pending.size > 0,
   };
@@ -1677,17 +1903,22 @@ export function reorderQueueEntries(
   return next;
 }
 
+export interface AppendSteeringNoteOptions {
+  expectedPriorCount?: number;
+  allowDuplicateTail?: boolean;
+}
+
 /**
  * Optimistically append an acknowledged steering note onto the running turn in `turnsByThread`
- * (matching Desktop `messages.ts` `steerTurn`), without duplicating if `turn_finished` already
- * landed or the same tail note is already recorded.
+ * (matching Desktop `messages.ts` `steerTurn`), idempotently deduplicating so RPC resolution +
+ * `turn_steered` WS event never render the same steering note twice regardless of arrival order.
  */
 export function appendSteeringNoteToTurns(
   turnsByThread: TurnsByThread,
   threadId: string,
   turnId: string,
   note: string,
-  expectedPriorCount?: number
+  optionsOrExpectedCount?: number | AppendSteeringNoteOptions
 ): TurnsByThread {
   const trimmed = note.trim();
   if (!trimmed) return turnsByThread;
@@ -1697,7 +1928,18 @@ export function appendSteeringNoteToTurns(
   if (idx < 0) return turnsByThread;
   const target = list[idx]!;
   if (target.status !== "running" && target.status !== "pending") return turnsByThread;
+
+  const expectedPriorCount =
+    typeof optionsOrExpectedCount === "number"
+      ? optionsOrExpectedCount
+      : optionsOrExpectedCount?.expectedPriorCount;
+  const allowDuplicateTail =
+    typeof optionsOrExpectedCount === "object" && Boolean(optionsOrExpectedCount?.allowDuplicateTail);
+
   if (expectedPriorCount !== undefined && target.steeringNotes.length !== expectedPriorCount) {
+    return turnsByThread;
+  }
+  if (!allowDuplicateTail && target.steeringNotes[target.steeringNotes.length - 1] === trimmed) {
     return turnsByThread;
   }
   const updated: TurnRecord = {
@@ -1707,4 +1949,262 @@ export function appendSteeringNoteToTurns(
   const nextList = list.slice();
   nextList[idx] = updated;
   return { ...turnsByThread, [threadId]: nextList };
+}
+
+// ============================================================================
+// Mobile Agent / Model Catalog Resolution & Slash Command Guards
+// ============================================================================
+
+export interface MobileCatalogContext {
+  doctorItems: AgentDoctorItem[];
+  sshAgents: Record<string, AgentDoctorItem[]>;
+  customAgents: CustomAgentConfig[];
+  agentOverrides: Record<string, AgentOverrideConfig>;
+  llmConfig?: LlmConfig;
+  discoveredModels: Record<string, AgentModelDescriptor[]>;
+  modelsLiveByAgent: Record<string, boolean>;
+}
+
+function parseBuiltinKey(key?: string | null): [string, string, string] | null {
+  if (!key) return null;
+  try {
+    const parts: unknown = JSON.parse(key);
+    return Array.isArray(parts) && parts.length === 3 && parts.every((p) => typeof p === "string")
+      ? (parts as [string, string, string])
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function isProviderConnected(config: LlmConfig, provider: LlmProvider): boolean {
+  if (
+    (provider.id !== "deepseek" && provider.id !== "chatgpt") ||
+    !provider.connected ||
+    !provider.version
+  ) {
+    return false;
+  }
+  if (provider.id !== "chatgpt") return true;
+  const status = config.chatgpt;
+  return Boolean(
+    status?.accounts.some((a) => a.id === status.activeId && a.signedIn && a.sharing)
+  );
+}
+
+function builtinModelDisplayName(provider: LlmProvider, model: LlmModel): string {
+  const label =
+    provider.id === "deepseek" && model.name.startsWith("DeepSeek ") ? "" : provider.name;
+  return [label, model.name || model.id].filter(Boolean).join(" · ");
+}
+
+function builtinAvailableEfforts(provider: LlmProvider, model: LlmModel): string[] {
+  const protocol = provider.protocol ?? "openai-completions";
+  const allowed =
+    provider.id === "deepseek"
+      ? protocol === "openai-completions" || protocol === "anthropic-messages"
+        ? ["none", "low", "high", "max"]
+        : []
+      : provider.id === "chatgpt" && protocol === "openai-responses"
+        ? ["low", "medium", "high"]
+        : [];
+  return allowed.filter((v) => model.efforts?.includes(v));
+}
+
+function builtinModels(config: LlmConfig): AgentModelDescriptor[] {
+  return config.providers.flatMap((provider) =>
+    !isProviderConnected(config, provider)
+      ? []
+      : provider.models
+          .filter((model) => model.enabled)
+          .map((model) => {
+            const id = JSON.stringify([provider.id, provider.version, model.id]);
+            return {
+              id,
+              displayName: builtinModelDisplayName(provider, model),
+              contextWindow: model.context,
+              isDefault: id === config.primary,
+              supportedEfforts: builtinAvailableEfforts(provider, model),
+              supportedSpeeds: [],
+            };
+          })
+  );
+}
+
+function builtinModelNameFromConfig(config: LlmConfig, key?: string | null): string {
+  const parts = parseBuiltinKey(key);
+  if (!parts) return "";
+  const [providerId, version, modelId] = parts;
+  const provider = config.providers.find(
+    (p) => p.id === providerId && p.version === version && isProviderConnected(config, p)
+  );
+  const model = provider?.models.find((m) => m.enabled && m.id === modelId);
+  if (provider && model) return builtinModelDisplayName(provider, model);
+  const fallbackProvider = config.providers.find((p) => p.id === providerId);
+  return `${fallbackProvider ? fallbackProvider.name : "Ollie"} · ${modelId}`;
+}
+
+export function resolveMobileSelectableAgents(
+  catalog: MobileCatalogContext,
+  project: ProjectRecord | null | undefined,
+  sshConnected: boolean,
+  currentAgentId: string
+): SelectableAgentItem[] {
+  const ssh = project?.ssh ?? null;
+  const doctorItems = ssh ? catalog.sshAgents[ssh.identity] ?? [] : catalog.doctorItems;
+  const agentOverrides = ssh
+    ? catalog.agentOverrides.ollie
+      ? { ollie: catalog.agentOverrides.ollie }
+      : undefined
+    : catalog.agentOverrides;
+  const customAgents = ssh ? [] : catalog.customAgents;
+  const includeBuiltin = !ssh || sshConnected || currentAgentId === "ollie";
+  return getSelectableAgents({
+    doctorItems,
+    settings: { agentOverrides },
+    customAgents,
+    currentAgentId,
+    includeBuiltin,
+  });
+}
+
+export function resolveMobileModelChoices(
+  catalog: MobileCatalogContext,
+  project: ProjectRecord | null | undefined,
+  agentId: string,
+  modelId: string
+) {
+  const ssh = project?.ssh ?? null;
+  const remoteAgents = ssh ? catalog.sshAgents[ssh.identity] ?? [] : undefined;
+  const effectiveCustomAgents = ssh ? [] : catalog.customAgents;
+  // Built-in "ollie" always uses Desktop's llmConfig (even on SSH projects, where Desktop drives LLM calls).
+  const builtinCfg = isMobileBuiltinAgent(agentId, effectiveCustomAgents)
+    ? catalog.llmConfig
+    : undefined;
+  const doctor = remoteAgents ?? catalog.doctorItems;
+  const discovered = remoteAgents ? {} : catalog.discoveredModels;
+  const overrides = remoteAgents ? undefined : catalog.agentOverrides;
+  const live = !remoteAgents && Boolean(catalog.modelsLiveByAgent[agentId]);
+
+  const available = builtinCfg
+    ? builtinModels(builtinCfg)
+    : getModelsForAgent(agentId, doctor, discovered, overrides);
+
+  const tiersForModel = (id: string) =>
+    builtinCfg
+      ? {
+          efforts: available.find((m) => m.id === id)?.supportedEfforts ?? [],
+          defaultEffort: null as string | null,
+          speeds: [] as string[],
+        }
+      : {
+          ...getEffortsForModel(agentId, id, doctor, discovered, overrides),
+          speeds: getSpeedsForModel(agentId, id, doctor, discovered, overrides),
+        };
+
+  const current = available.find((m) =>
+    modelId ? m.id === modelId : !builtinCfg && live && m.isDefault
+  );
+  const missingName = builtinCfg ? builtinModelNameFromConfig(builtinCfg, modelId) : undefined;
+  const tiers = tiersForModel(modelId);
+  return {
+    builtin: Boolean(builtinCfg),
+    available,
+    current,
+    missingName,
+    live: Boolean(builtinCfg) || live,
+    unlisted:
+      !current && (Boolean(builtinCfg) || (Boolean(modelId) && live && available.length > 0)),
+    ...tiers,
+    tiersForModel,
+  };
+}
+
+export type MobileSlashCommandId =
+  | "/plan"
+  | "/supervised"
+  | "/edits"
+  | "/auto"
+  | "/diff"
+  | "/git-diff"
+  | "/git-branch"
+  | "/new";
+
+export interface MobileSlashCommandDescriptor {
+  cmd: MobileSlashCommandId;
+  desc: string;
+}
+
+/**
+ * Filter slash commands by current thread permissions, running state, execution-mode policy,
+ * and project context so disallowed actions are never offered in the slash menu.
+ */
+export function resolveMobileSlashCommands(params: {
+  filter: string | null;
+  thread: Pick<ThreadRecord, "threadId" | "executionMode" | "activeAgentId" | "archived">;
+  project: ProjectRecord | null;
+  canWrite: boolean;
+  interactive: boolean;
+  canManageThread: boolean;
+  isRunning: boolean;
+  allowElevation: boolean;
+}): MobileSlashCommandDescriptor[] {
+  const {
+    filter,
+    thread,
+    project,
+    canWrite,
+    interactive,
+    canManageThread,
+    isRunning,
+    allowElevation,
+  } = params;
+  if (filter === null) return [];
+
+  const items: MobileSlashCommandDescriptor[] = [];
+  const canChangeMode = canWrite && interactive && canManageThread && !isRunning;
+  const modeEntries: Array<{ cmd: MobileSlashCommandId; mode: AgentExecutionMode; desc: string }> = [
+    { cmd: "/plan", mode: "plan", desc: "切换至「仅规划（只读）」" },
+    { cmd: "/supervised", mode: "supervised", desc: "切换至「每次确认」" },
+    { cmd: "/edits", mode: "accept_edits", desc: "切换至「自动编辑」" },
+    { cmd: "/auto", mode: "auto", desc: "切换至「自动执行」" },
+  ];
+
+  if (canChangeMode) {
+    for (const entry of modeEntries) {
+      if (
+        canSelectModeOnMobile(
+          thread.executionMode,
+          entry.mode,
+          project,
+          thread.activeAgentId,
+          allowElevation
+        )
+      ) {
+        items.push({ cmd: entry.cmd, desc: entry.desc });
+      }
+    }
+  }
+
+  const isDraft = isMobileDraftThreadId(thread.threadId);
+  if (project !== null && !isDraft) {
+    items.push({ cmd: "/diff", desc: "切换到代码变更视图" });
+  }
+  if (project !== null && canWrite && interactive) {
+    items.push(
+      { cmd: "/git-diff", desc: "插入 @git:diff 引用当前变更" },
+      { cmd: "/git-branch", desc: "插入 @git:branch 引用分支上下文" }
+    );
+  }
+  if (canWrite && canManageThread && !isDraft) {
+    items.push({
+      cmd: "/new",
+      desc: project ? "在当前项目下新建会话" : "新建临时单聊",
+    });
+  }
+
+  const query = filter.toLowerCase();
+  return items.filter(
+    (i) => i.cmd.slice(1).includes(query) || i.desc.toLowerCase().includes(query)
+  );
 }

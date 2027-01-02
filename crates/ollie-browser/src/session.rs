@@ -5,7 +5,7 @@ use crate::actions::{
     self, BrowserStatusInfo, ElementTarget, MouseButton, NavigateTarget, NavigationResult,
     ScreenshotResult, ScrollDirection, ScrollPosition, SelectedOption, TabInfo,
 };
-use crate::cdp::{CdpClient, ConsoleMessage};
+use crate::cdp::{CdpClient, CdpEvent, ConsoleMessage};
 use crate::chrome_indicator::Activity;
 use crate::error::{BrowserError, BrowserResult};
 use crate::launcher::{
@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{broadcast, Mutex};
 
 // The CDP attachment is cached, but the activity indication lasts only for
 // this use of the session (including cancellation/error paths).
@@ -36,6 +36,7 @@ impl std::ops::Deref for ToolSession {
 #[derive(Default)]
 struct SessionState {
     client: Option<CdpClient>,
+    event_rx: Option<broadcast::Receiver<CdpEvent>>,
     active_target_id: Option<String>,
     attached_sessions: HashMap<String, String>,
     pending_attach: Option<tokio::task::JoinHandle<BrowserResult<(String, String)>>>,
@@ -43,6 +44,50 @@ struct SessionState {
 }
 
 impl SessionState {
+    fn drain_detach_events(&mut self) {
+        let Some(rx) = self.event_rx.as_mut() else {
+            return;
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(event) => {
+                    if event.method == "Target.detachedFromTarget" {
+                        if let Some(detached_sid) =
+                            event.params.get("sessionId").and_then(Value::as_str)
+                        {
+                            let mut removed_active = false;
+                            self.attached_sessions.retain(|tid, sid| {
+                                let keep = sid != detached_sid;
+                                if !keep && self.active_target_id.as_deref() == Some(tid.as_str()) {
+                                    removed_active = true;
+                                }
+                                keep
+                            });
+                            if removed_active {
+                                self.refs.clear();
+                            }
+                        }
+                    }
+                }
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Empty)
+                | Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+    }
+
+    fn evict_stale_session(&mut self, target_id: &str, session_id: &str) {
+        if self.attached_sessions.get(target_id).map(String::as_str) == Some(session_id) {
+            self.attached_sessions.remove(target_id);
+        }
+        if let Some(client) = &self.client {
+            client.invalidate_isolated_world(session_id);
+        }
+        if self.active_target_id.as_deref() == Some(target_id) {
+            self.refs.clear();
+        }
+    }
+
     // The MCP bridge can be retired while Chrome is still attaching. Keep the
     // request alive so close_browser can reclaim the resulting session ID.
     async fn finish_pending_attach(&mut self) -> BrowserResult<()> {
@@ -66,7 +111,9 @@ impl SessionState {
     }
 
     async fn session_id(&mut self, client: &CdpClient, target_id: &str) -> BrowserResult<String> {
+        self.drain_detach_events();
         self.finish_pending_attach().await?;
+        self.drain_detach_events();
         if let Some(session) = self.attached_sessions.get(target_id) {
             return Ok(session.clone());
         }
@@ -146,8 +193,10 @@ impl BrowserManager {
     /// and element references. Only the application may reconnect or close it.
     pub fn from_shared_client(mut config: BrowserConfig, client: CdpClient) -> Self {
         config.cdp_endpoint = Some(client.ws_url().to_owned());
+        let event_rx = Some(client.subscribe_events());
         let state = SessionState {
             client: Some(client),
+            event_rx,
             active_target_id: config.external_target_id().map(str::to_owned),
             ..SessionState::default()
         };
@@ -242,9 +291,19 @@ impl BrowserManager {
     /// 3. Capture a compact AXTree + live DOM snapshot of the active page, updating element refs.
     pub async fn snapshot(&self, max_elements: Option<usize>) -> BrowserResult<PageSnapshot> {
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) =
+        let (client, target_id, session_id) =
             self.ensure_active_session_locked(&mut guard).await?;
-        let (mut snap, ref_map) = collect_page_snapshot(&client, &session_id, max_elements).await?;
+        let res = match collect_page_snapshot(&client, &session_id, max_elements).await {
+            Ok(v) => v,
+            Err(err) if is_stale_session_error(&err) => {
+                guard.evict_stale_session(&target_id, &session_id);
+                let (client, _tid, fresh_sid) =
+                    self.ensure_active_session_locked(&mut guard).await?;
+                collect_page_snapshot(&client, &fresh_sid, max_elements).await?
+            }
+            Err(err) => return Err(err),
+        };
+        let (mut snap, ref_map) = res;
         if self.web_only {
             let url = web_page_url(&snap.url).ok_or_else(web_page_required)?;
             if url != snap.url {
@@ -264,13 +323,29 @@ impl BrowserManager {
             Some(indicator) => Some(indicator.hide(&target_id).await?),
             None => None,
         };
-        actions::capture_screenshot(
+        match actions::capture_screenshot(
             &client,
             &session_id,
             &self.inner.config.screenshots_dir,
             full_page,
         )
         .await
+        {
+            Ok(res) => Ok(res),
+            Err(err) if is_stale_session_error(&err) => {
+                guard.evict_stale_session(&target_id, &session_id);
+                let (client, _tid, fresh_sid) =
+                    self.ensure_active_session_locked(&mut guard).await?;
+                actions::capture_screenshot(
+                    &client,
+                    &fresh_sid,
+                    &self.inner.config.screenshots_dir,
+                    full_page,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// 5. Return recent captured console logs and uncaught exceptions for the active tab.
@@ -571,9 +646,9 @@ impl BrowserManager {
         double_click: bool,
     ) -> BrowserResult<()> {
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) =
+        let (client, target_id, session_id) =
             self.ensure_active_session_locked(&mut guard).await?;
-        actions::click_element(
+        let res = actions::click_element(
             &client,
             &session_id,
             &guard.refs,
@@ -581,24 +656,43 @@ impl BrowserManager {
             button,
             double_click,
         )
-        .await
+        .await;
+        if let Err(ref err) = res {
+            if is_stale_session_error(err) {
+                guard.evict_stale_session(&target_id, &session_id);
+            }
+        }
+        res
     }
 
     /// 12. Focus a form input/textarea/contenteditable element, clear existing text,
     ///     insert new text (including Unicode/CJK), and optionally press Enter.
     pub async fn fill(&self, target: ElementTarget, text: &str, submit: bool) -> BrowserResult<()> {
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) =
+        let (client, target_id, session_id) =
             self.ensure_active_session_locked(&mut guard).await?;
-        actions::fill_element(&client, &session_id, &guard.refs, &target, text, submit).await
+        let res =
+            actions::fill_element(&client, &session_id, &guard.refs, &target, text, submit).await;
+        if let Err(ref err) = res {
+            if is_stale_session_error(err) {
+                guard.evict_stale_session(&target_id, &session_id);
+            }
+        }
+        res
     }
 
     /// 13. Send a keyboard key or modifier chord (e.g. `"Enter"`, `"Escape"`, `"Control+a"`).
     pub async fn press_key(&self, key: &str) -> BrowserResult<()> {
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) =
+        let (client, target_id, session_id) =
             self.ensure_active_session_locked(&mut guard).await?;
-        actions::press_key(&client, &session_id, key).await
+        let res = actions::press_key(&client, &session_id, key).await;
+        if let Err(ref err) = res {
+            if is_stale_session_error(err) {
+                guard.evict_stale_session(&target_id, &session_id);
+            }
+        }
+        res
     }
 
     /// 14. Select an `<option>` inside a `<select>` element by value or visible label.
@@ -608,9 +702,17 @@ impl BrowserManager {
         value_or_label: &str,
     ) -> BrowserResult<SelectedOption> {
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) =
+        let (client, target_id, session_id) =
             self.ensure_active_session_locked(&mut guard).await?;
-        actions::select_option(&client, &session_id, &guard.refs, &target, value_or_label).await
+        let res =
+            actions::select_option(&client, &session_id, &guard.refs, &target, value_or_label)
+                .await;
+        if let Err(ref err) = res {
+            if is_stale_session_error(err) {
+                guard.evict_stale_session(&target_id, &session_id);
+            }
+        }
+        res
     }
 
     /// 15. Scroll the window or a target scrollable container.
@@ -621,9 +723,9 @@ impl BrowserManager {
         target: Option<ElementTarget>,
     ) -> BrowserResult<ScrollPosition> {
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) =
+        let (client, target_id, session_id) =
             self.ensure_active_session_locked(&mut guard).await?;
-        actions::scroll_page(
+        let res = actions::scroll_page(
             &client,
             &session_id,
             &guard.refs,
@@ -631,7 +733,13 @@ impl BrowserManager {
             amount,
             target.as_ref(),
         )
-        .await
+        .await;
+        if let Err(ref err) = res {
+            if is_stale_session_error(err) {
+                guard.evict_stale_session(&target_id, &session_id);
+            }
+        }
+        res
     }
 
     /// 16. Wait for text and/or a visible CSS selector to appear (timeout capped at 30,000 ms).
@@ -642,9 +750,18 @@ impl BrowserManager {
         timeout_ms: Option<u64>,
     ) -> BrowserResult<()> {
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) =
+        let (client, target_id, session_id) =
             self.ensure_active_session_locked(&mut guard).await?;
-        actions::wait_for(&client, &session_id, text, selector, timeout_ms).await
+        match actions::wait_for(&client, &session_id, text, selector, timeout_ms).await {
+            Ok(()) => Ok(()),
+            Err(err) if is_stale_session_error(&err) => {
+                guard.evict_stale_session(&target_id, &session_id);
+                let (client, _tid, fresh_sid) =
+                    self.ensure_active_session_locked(&mut guard).await?;
+                actions::wait_for(&client, &fresh_sid, text, selector, timeout_ms).await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// 17. Evaluate a JavaScript expression in the active tab context and return the JSON result.
@@ -655,9 +772,18 @@ impl BrowserManager {
             ));
         }
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) =
+        let (client, target_id, session_id) =
             self.ensure_active_session_locked(&mut guard).await?;
-        actions::evaluate_js(&client, &session_id, expression).await
+        match actions::evaluate_js(&client, &session_id, expression).await {
+            Ok(val) => Ok(val),
+            Err(err) if is_stale_session_error(&err) => {
+                guard.evict_stale_session(&target_id, &session_id);
+                let (client, _tid, fresh_sid) =
+                    self.ensure_active_session_locked(&mut guard).await?;
+                actions::evaluate_js(&client, &fresh_sid, expression).await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn ensure_connected_locked(&self, guard: &mut SessionState) -> BrowserResult<CdpClient> {
@@ -675,6 +801,7 @@ impl BrowserManager {
         let ws_url = ensure_browser_ws_url(&self.inner.config).await?;
         let client = CdpClient::connect(&ws_url).await?;
 
+        guard.event_rx = Some(client.subscribe_events());
         guard.client = Some(client.clone());
         guard.active_target_id = self.inner.config.external_target_id().map(str::to_owned);
         guard.pending_attach = None;
@@ -688,6 +815,7 @@ impl BrowserManager {
         &self,
         guard: &mut SessionState,
     ) -> BrowserResult<(CdpClient, String, ToolSession)> {
+        guard.drain_detach_events();
         let client = self.ensure_connected_locked(guard).await?;
 
         let tabs = self
@@ -729,15 +857,31 @@ impl BrowserManager {
     }
 }
 
+fn is_stale_session_error(err: &BrowserError) -> bool {
+    match err {
+        BrowserError::Cdp { message, .. } => actions::is_detached_session_message(message),
+        _ => false,
+    }
+}
+
 pub(crate) async fn attach_to_target(client: &CdpClient, target_id: &str) -> BrowserResult<String> {
+    attach_to_target_with_timeout(client, target_id, Duration::from_secs(30)).await
+}
+
+pub(crate) async fn attach_to_target_with_timeout(
+    client: &CdpClient,
+    target_id: &str,
+    timeout: Duration,
+) -> BrowserResult<String> {
     let attached = client
-        .send(
+        .send_with_timeout(
             "Target.attachToTarget",
             json!({
                 "targetId": target_id,
                 "flatten": true,
             }),
             None,
+            timeout,
         )
         .await?;
 
@@ -1381,5 +1525,97 @@ mod tests {
                 .target_id,
             "t-blank"
         );
+    }
+
+    #[tokio::test]
+    async fn detached_event_and_stale_session_error_evict_and_reattach_cleanly() {
+        use tokio::sync::mpsc;
+
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(32);
+        let (in_tx, in_rx) = mpsc::channel::<String>(32);
+        let client = CdpClient::from_channels("extension://detach-test".into(), out_tx, in_rx);
+        let manager = BrowserManager::from_shared_client(
+            BrowserConfig::from_browser_dir("unused"),
+            client.clone(),
+        );
+
+        let peer = tokio::spawn(async move {
+            let mut attach_seq = 0usize;
+            while let Some(raw) = out_rx.recv().await {
+                let req: Value = serde_json::from_str(&raw).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                let sid = req["sessionId"].as_str().unwrap_or("");
+                let msg = match method {
+                    "Target.getTargets" => json!({
+                        "id": id,
+                        "result": {
+                            "targetInfos": [{
+                                "targetId": "tab-1",
+                                "type": "page",
+                                "title": "App",
+                                "url": "https://example.com"
+                            }]
+                        }
+                    }),
+                    "Target.attachToTarget" => {
+                        attach_seq += 1;
+                        json!({
+                            "id": id,
+                            "result": { "sessionId": format!("sess-{attach_seq}") }
+                        })
+                    }
+                    "Page.enable" | "Runtime.enable" | "Log.enable" => {
+                        json!({ "id": id, "result": {} })
+                    }
+                    "Runtime.evaluate" => {
+                        if sid == "sess-2" {
+                            // Simulate a raced detach where sess-2 died before event arrived
+                            json!({
+                                "id": id,
+                                "error": { "code": -32000, "message": "Session with given id not found" }
+                            })
+                        } else {
+                            let res = json!({
+                                "id": id,
+                                "result": { "result": { "type": "string", "value": sid } }
+                            });
+                            if sid == "sess-1" {
+                                // Send reply then immediately push Target.detachedFromTarget
+                                in_tx.send(res.to_string()).await.unwrap();
+                                in_tx
+                                    .send(
+                                        json!({
+                                            "method": "Target.detachedFromTarget",
+                                            "params": { "sessionId": "sess-1", "targetId": "tab-1" }
+                                        })
+                                        .to_string(),
+                                    )
+                                    .await
+                                    .unwrap();
+                                continue;
+                            }
+                            res
+                        }
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                in_tx.send(msg.to_string()).await.unwrap();
+            }
+            attach_seq
+        });
+
+        // 1. Initial call attaches sess-1; peer then emits Target.detachedFromTarget(sess-1)
+        let v1 = manager.evaluate_js("'a'").await.unwrap();
+        assert_eq!(v1, json!("sess-1"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 2. Next call sees Target.detachedFromTarget -> evicts sess-1 -> attaches sess-2 ->
+        //    sess-2 fails with "Session with given id not found" -> auto-evicts and recovers on sess-3!
+        let v2 = manager.evaluate_js("'b'").await.unwrap();
+        assert_eq!(v2, json!("sess-3"));
+
+        client.disconnect();
+        assert_eq!(peer.await.unwrap(), 3);
     }
 }

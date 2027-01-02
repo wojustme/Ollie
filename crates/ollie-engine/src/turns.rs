@@ -735,11 +735,12 @@ impl OllieEngine {
         };
         let auto_title = if seq == 1
             && (is_default_thread_title(&thread.title)
-                || edit_target
-                    .as_ref()
-                    .is_some_and(|old| thread.title == build_heuristic_title(&old.prompt)))
+                || edit_target.as_ref().is_some_and(|old| {
+                    build_turn_auto_title(&old.prompt, &old.attachments).as_deref()
+                        == Some(thread.title.as_str())
+                }))
         {
-            Some(build_heuristic_title(&input.prompt))
+            build_turn_auto_title(&input.prompt, &input.attachments)
         } else {
             None
         };
@@ -964,6 +965,11 @@ impl OllieEngine {
             } else {
                 None
             };
+        let prototype_mcp_enabled = prototype_turn_guard.is_some()
+            && request
+                .mcp_servers
+                .iter()
+                .any(|s| s.id.eq_ignore_ascii_case(BUILTIN_PROTOTYPE_MCP_ID));
         let (permission_gate, question_gate): (Arc<dyn PermissionGate>, Arc<dyn QuestionGate>) =
             if builtin {
                 (
@@ -984,19 +990,55 @@ impl OllieEngine {
                         Arc::clone(self),
                         request.execution_mode,
                         prototype_only,
+                        prototype_mcp_enabled,
                     )),
                     Arc::new(EngineQuestionGate {
                         engine: Arc::clone(self),
                     }),
                 )
             };
-        let initial_steps = self.build_initial_trajectory_steps(
-            &turn,
-            &request,
-            llm.as_deref(),
-            binding.as_deref().and_then(|b| b.instructions.as_deref()),
-            remote.is_some(),
-        );
+        let initial_steps = {
+            let store = Arc::clone(&self.store);
+            let turn_clone = turn.clone();
+            let workspace_root = request.workspace_root.clone();
+            let mcp_ids: Vec<String> = request.mcp_servers.iter().map(|s| s.id.clone()).collect();
+            let context_blocks = request.context_blocks.clone();
+            let llm_sys = llm
+                .as_deref()
+                .map(|p| p.system_prompt_text())
+                .filter(|s| !s.trim().is_empty());
+            let llm_access = llm.as_deref().map(|p| {
+                (
+                    p.target.allow_read,
+                    p.target.allow_actions,
+                    p.target.extended_read,
+                    p.target
+                        .external
+                        .as_deref()
+                        .is_some_and(llm::runner::External::uses_computer),
+                    p.has_documents(),
+                )
+            });
+            let proj_inst = binding
+                .as_deref()
+                .and_then(|b| b.instructions.clone());
+            let is_remote = remote.is_some();
+            tokio::task::spawn_blocking(move || {
+                build_initial_trajectory_steps(
+                    &store,
+                    &turn_clone,
+                    &workspace_root,
+                    &mcp_ids,
+                    &context_blocks,
+                    llm_sys,
+                    llm_access,
+                    proj_inst.as_deref(),
+                    is_remote,
+                )
+            })
+            .await
+            .unwrap_or_default()
+        };
         struct LiveTrajectoryGuard<'a> {
             engine: &'a OllieEngine,
             turn_id: String,
@@ -1044,12 +1086,18 @@ impl OllieEngine {
                     request.workspace_root = PathBuf::from(remote_sess.worktree_path());
                     target.target.remote_session = Some(Arc::clone(&remote_sess));
                     let ping_sess = Arc::clone(&remote_sess);
+                    let ping_cancel = ollie_agents::CancellationToken::new();
+                    let ping_stop = ping_cancel.clone();
                     let ping_task = tokio::spawn(async move {
                         let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
                         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         tick.tick().await;
                         loop {
-                            tick.tick().await;
+                            tokio::select! {
+                                biased;
+                                _ = ping_stop.cancelled() => break,
+                                _ = tick.tick() => {}
+                            }
                             if ping_sess.ping().await.is_err() {
                                 break;
                             }
@@ -1063,7 +1111,14 @@ impl OllieEngine {
                         lease.cancel.clone(),
                     )
                     .await;
-                    ping_task.abort();
+                    ping_cancel.cancel();
+                    let abort_handle = ping_task.abort_handle();
+                    if tokio::time::timeout(std::time::Duration::from_secs(2), ping_task)
+                        .await
+                        .is_err()
+                    {
+                        abort_handle.abort();
+                    }
                     let done = remote_sess
                         .finish(
                             self,
@@ -1491,220 +1546,6 @@ impl OllieEngine {
         Ok(())
     }
 
-    fn build_initial_trajectory_steps(
-        &self,
-        turn: &TurnRecord,
-        request: &AgentTurnRequest,
-        llm: Option<&llm::runner::Prepared>,
-        project_instructions: Option<&str>,
-        is_remote: bool,
-    ) -> Vec<ollie_core::TrajectoryStep> {
-        use ollie_core::{
-            bound_trajectory_text, ContextStepKind, SystemStepKind, TrajectoryStep,
-            MAX_TRAJECTORY_DETAIL_BYTES,
-        };
-
-        let mut steps = Vec::new();
-        let ts = turn.started_at.clone();
-        let prev_turn = if turn.seq > 1 {
-            self.store
-                .list_turns_page(&turn.thread_id, Some(turn.seq), 1)
-                .ok()
-                .and_then(|mut list| list.pop())
-        } else {
-            None
-        };
-
-        // 1. System prompt (white-box for Builtin Ollie, project system_prompt for CLIs)
-        let sys_text = if let Some(prepared) = llm {
-            let text = prepared.system_prompt_text();
-            (!text.trim().is_empty()).then_some(text)
-        } else {
-            project_instructions
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        };
-        if let Some(sys) = sys_text {
-            let bounded = bound_trajectory_text(&sys, MAX_TRAJECTORY_DETAIL_BYTES);
-            if turn.seq == 1 {
-                steps.push(TrajectoryStep::System {
-                    id: format!("{}:sys:init", turn.turn_id),
-                    event: SystemStepKind::InitialPrompt,
-                    summary: "初始系统提示词".to_string(),
-                    detail: Some(bounded),
-                    timestamp: ts.clone(),
-                });
-            } else {
-                // Only record PromptUpdated when the effective system text changed vs the last recorded system step.
-                let last_sys = self
-                    .store
-                    .get_thread_trajectory(&turn.thread_id)
-                    .ok()
-                    .and_then(|traj| {
-                        traj.turns
-                            .into_iter()
-                            .filter(|t| t.seq < turn.seq)
-                            .rev()
-                            .find_map(|t| {
-                                t.steps.into_iter().rev().find_map(|s| match s {
-                                    TrajectoryStep::System { detail, .. } => detail,
-                                    _ => None,
-                                })
-                            })
-                    });
-                if last_sys.as_deref() != Some(bounded.as_str()) {
-                    steps.push(TrajectoryStep::System {
-                        id: format!("{}:sys:upd", turn.turn_id),
-                        event: SystemStepKind::PromptUpdated,
-                        summary: "系统提示词已更新".to_string(),
-                        detail: Some(bounded),
-                        timestamp: ts.clone(),
-                    });
-                }
-            }
-        }
-
-        // 2. Cross-turn policy & model/agent changes
-        if let Some(ref prev) = prev_turn {
-            if prev.execution_mode != turn.execution_mode {
-                steps.push(TrajectoryStep::Context {
-                    id: format!("{}:ctx:policy", turn.turn_id),
-                    event: ContextStepKind::PolicyChanged,
-                    summary: format!(
-                        "The user changed the execution mode from \"{}\" to \"{}\".",
-                        prev.execution_mode.as_str(),
-                        turn.execution_mode.as_str()
-                    ),
-                    detail: None,
-                    timestamp: ts.clone(),
-                });
-            }
-            let prev_model = prev.model_id.as_deref().unwrap_or("");
-            let curr_model = turn.model_id.as_deref().unwrap_or("");
-            if prev.agent_id != turn.agent_id || prev_model != curr_model {
-                let from_desc = if prev_model.is_empty() {
-                    prev.agent_id.clone()
-                } else {
-                    format!("{}/{}", prev.agent_id, prev_model)
-                };
-                let to_desc = if curr_model.is_empty() {
-                    turn.agent_id.clone()
-                } else {
-                    format!("{}/{}", turn.agent_id, curr_model)
-                };
-                steps.push(TrajectoryStep::Context {
-                    id: format!("{}:ctx:model", turn.turn_id),
-                    event: ContextStepKind::ModelChanged,
-                    summary: format!(
-                        "[model changed: previous turns used {}; this turn continues with {}]",
-                        from_desc, to_desc
-                    ),
-                    detail: None,
-                    timestamp: ts.clone(),
-                });
-            }
-        }
-
-        // 3. Environment, MCP & tool grants context (on turn 1 or when remote/MCP/documents active)
-        let mut env_parts = Vec::new();
-        if turn.seq == 1 || is_remote {
-            env_parts.push(format!(
-                "Workspace: {}{}",
-                request.workspace_root.display(),
-                if is_remote { " (SSH)" } else { "" }
-            ));
-            env_parts.push(format!("Policy: {}", turn.execution_mode.as_str()));
-        }
-        if !request.mcp_servers.is_empty() {
-            let names = request
-                .mcp_servers
-                .iter()
-                .map(|s| s.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            env_parts.push(format!("MCP: {names}"));
-        }
-        if let Some(prepared) = llm {
-            if prepared.target.allow_read {
-                env_parts.push(if prepared.target.allow_actions {
-                    "Project access: read/write/shell".into()
-                } else if prepared.target.extended_read {
-                    "Project access: read/search/git".into()
-                } else {
-                    "Project access: read-only".into()
-                });
-            }
-            if prepared
-                .target
-                .external
-                .as_deref()
-                .is_some_and(llm::runner::External::uses_computer)
-            {
-                env_parts.push("Computer-Use: enabled".into());
-            }
-        }
-        if !env_parts.is_empty() {
-            let joined = env_parts.join(" · ");
-            steps.push(TrajectoryStep::Context {
-                id: format!("{}:ctx:env", turn.turn_id),
-                event: ContextStepKind::Environment,
-                summary: format!("<system-reminder> {joined} </system-reminder>"),
-                detail: Some(joined),
-                timestamp: ts.clone(),
-            });
-        }
-
-        if turn.seq > 1 && turn.context_mode == ContextExecutionMode::ReplayFolded {
-            let detail = if !request.context_blocks.is_empty() {
-                Some(bound_trajectory_text(
-                    &request
-                        .context_blocks
-                        .iter()
-                        .map(|b| format!("[{}] {}", b.kind, b.content))
-                        .collect::<Vec<_>>()
-                        .join("\n\n"),
-                    MAX_TRAJECTORY_DETAIL_BYTES,
-                ))
-            } else {
-                None
-            };
-            steps.push(TrajectoryStep::Context {
-                id: format!("{}:ctx:replay", turn.turn_id),
-                event: ContextStepKind::Compaction,
-                summary: "Context restored via folded history replay (ReplayFolded).".to_string(),
-                detail,
-                timestamp: ts.clone(),
-            });
-        }
-
-        // 4. User prompt
-        if !turn.prompt.is_empty() || !turn.attachments.is_empty() {
-            steps.push(TrajectoryStep::User {
-                id: format!("{}:usr", turn.turn_id),
-                timestamp: ts.clone(),
-            });
-        }
-
-        if !turn.attachments.is_empty() || llm.is_some_and(llm::runner::Prepared::has_documents) {
-            let names = turn
-                .attachments
-                .iter()
-                .map(|a| a.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            steps.push(TrajectoryStep::Context {
-                id: format!("{}:ctx:att", turn.turn_id),
-                event: ContextStepKind::Attachment,
-                summary: format!("Attached {} file(s): {}", turn.attachments.len(), names),
-                detail: Some(names),
-                timestamp: ts,
-            });
-        }
-
-        steps
-    }
-
     pub fn cancel_turn(&self, thread_id: &str) -> OllieResult<()> {
         if let Ok(Some(q)) = self.store.pause_non_empty_thread_queue(thread_id) {
             self.emit_queue_updated(&q);
@@ -1716,6 +1557,223 @@ impl OllieEngine {
         self.refresh_tray();
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_initial_trajectory_steps(
+    store: &OllieStore,
+    turn: &TurnRecord,
+    workspace_root: &Path,
+    mcp_server_ids: &[String],
+    context_blocks: &[ContextBlock],
+    llm_system_prompt: Option<String>,
+    llm_access: Option<(bool, bool, bool, bool, bool)>,
+    project_instructions: Option<&str>,
+    is_remote: bool,
+) -> Vec<ollie_core::TrajectoryStep> {
+    use ollie_core::{
+        bound_trajectory_text, ContextStepKind, SystemStepKind, TrajectoryStep,
+        MAX_TRAJECTORY_DETAIL_BYTES,
+    };
+
+    let mut steps = Vec::new();
+    let ts = turn.started_at.clone();
+    let prev_turn = if turn.seq > 1 {
+        store
+            .list_turns_page(&turn.thread_id, Some(turn.seq), 1)
+            .ok()
+            .and_then(|mut list| list.pop())
+    } else {
+        None
+    };
+
+    // 1. System prompt (white-box for Builtin Ollie, project system_prompt for CLIs)
+    let sys_text = if let Some(text) = llm_system_prompt {
+        Some(text)
+    } else {
+        project_instructions
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(sys) = sys_text {
+        let bounded = bound_trajectory_text(&sys, MAX_TRAJECTORY_DETAIL_BYTES);
+        if turn.seq == 1 {
+            steps.push(TrajectoryStep::System {
+                id: format!("{}:sys:init", turn.turn_id),
+                event: SystemStepKind::InitialPrompt,
+                summary: "初始系统提示词".to_string(),
+                detail: Some(bounded),
+                timestamp: ts.clone(),
+            });
+        } else {
+            // Only fetch the single most recent prior turn containing a System step
+            // instead of loading and deserializing every turn in the thread.
+            let extract_last_sys = |page: ollie_core::ThreadTrajectoryPage| {
+                page.trajectory.turns.into_iter().rev().find_map(|t| {
+                    t.steps.into_iter().rev().find_map(|s| match s {
+                        TrajectoryStep::System { detail, .. } => detail,
+                        _ => None,
+                    })
+                })
+            };
+            let last_sys = store
+                .get_thread_trajectory_page_filtered(
+                    &turn.thread_id,
+                    Some(turn.seq),
+                    1,
+                    "\"kind\":\"system\"",
+                    false,
+                )
+                .ok()
+                .and_then(extract_last_sys)
+                .or_else(|| {
+                    // Legacy fallback: turn 1 may have empty trajectory_json and synthesize its System step on demand.
+                    store
+                        .get_thread_trajectory_page(&turn.thread_id, Some(2), 1)
+                        .ok()
+                        .and_then(extract_last_sys)
+                });
+            if last_sys.as_deref() != Some(bounded.as_str()) {
+                steps.push(TrajectoryStep::System {
+                    id: format!("{}:sys:upd", turn.turn_id),
+                    event: SystemStepKind::PromptUpdated,
+                    summary: "系统提示词已更新".to_string(),
+                    detail: Some(bounded),
+                    timestamp: ts.clone(),
+                });
+            }
+        }
+    }
+
+    // 2. Cross-turn policy & model/agent changes
+    if let Some(ref prev) = prev_turn {
+        if prev.execution_mode != turn.execution_mode {
+            steps.push(TrajectoryStep::Context {
+                id: format!("{}:ctx:policy", turn.turn_id),
+                event: ContextStepKind::PolicyChanged,
+                summary: format!(
+                    "The user changed the execution mode from \"{}\" to \"{}\".",
+                    prev.execution_mode.as_str(),
+                    turn.execution_mode.as_str()
+                ),
+                detail: None,
+                timestamp: ts.clone(),
+            });
+        }
+        let prev_model = prev.model_id.as_deref().unwrap_or("");
+        let curr_model = turn.model_id.as_deref().unwrap_or("");
+        if prev.agent_id != turn.agent_id || prev_model != curr_model {
+            let from_desc = if prev_model.is_empty() {
+                prev.agent_id.clone()
+            } else {
+                format!("{}/{}", prev.agent_id, prev_model)
+            };
+            let to_desc = if curr_model.is_empty() {
+                turn.agent_id.clone()
+            } else {
+                format!("{}/{}", turn.agent_id, curr_model)
+            };
+            steps.push(TrajectoryStep::Context {
+                id: format!("{}:ctx:model", turn.turn_id),
+                event: ContextStepKind::ModelChanged,
+                summary: format!(
+                    "[model changed: previous turns used {}; this turn continues with {}]",
+                    from_desc, to_desc
+                ),
+                detail: None,
+                timestamp: ts.clone(),
+            });
+        }
+    }
+
+    // 3. Environment, MCP & tool grants context (on turn 1 or when remote/MCP/documents active)
+    let mut env_parts = Vec::new();
+    if turn.seq == 1 || is_remote {
+        env_parts.push(format!(
+            "Workspace: {}{}",
+            workspace_root.display(),
+            if is_remote { " (SSH)" } else { "" }
+        ));
+        env_parts.push(format!("Policy: {}", turn.execution_mode.as_str()));
+    }
+    if !mcp_server_ids.is_empty() {
+        env_parts.push(format!("MCP: {}", mcp_server_ids.join(", ")));
+    }
+    let mut has_documents = false;
+    if let Some((allow_read, allow_actions, extended_read, uses_computer, docs)) = llm_access {
+        has_documents = docs;
+        if allow_read {
+            env_parts.push(if allow_actions {
+                "Project access: read/write/shell".into()
+            } else if extended_read {
+                "Project access: read/search/git".into()
+            } else {
+                "Project access: read-only".into()
+            });
+        }
+        if uses_computer {
+            env_parts.push("Computer-Use: enabled".into());
+        }
+    }
+    if !env_parts.is_empty() {
+        let joined = env_parts.join(" · ");
+        steps.push(TrajectoryStep::Context {
+            id: format!("{}:ctx:env", turn.turn_id),
+            event: ContextStepKind::Environment,
+            summary: format!("<system-reminder> {joined} </system-reminder>"),
+            detail: Some(joined),
+            timestamp: ts.clone(),
+        });
+    }
+
+    if turn.seq > 1 && turn.context_mode == ContextExecutionMode::ReplayFolded {
+        let detail = if !context_blocks.is_empty() {
+            Some(bound_trajectory_text(
+                &context_blocks
+                    .iter()
+                    .map(|b| format!("[{}] {}", b.kind, b.content))
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+                MAX_TRAJECTORY_DETAIL_BYTES,
+            ))
+        } else {
+            None
+        };
+        steps.push(TrajectoryStep::Context {
+            id: format!("{}:ctx:replay", turn.turn_id),
+            event: ContextStepKind::Compaction,
+            summary: "Context restored via folded history replay (ReplayFolded).".to_string(),
+            detail,
+            timestamp: ts.clone(),
+        });
+    }
+
+    // 4. User prompt
+    if !turn.prompt.is_empty() || !turn.attachments.is_empty() {
+        steps.push(TrajectoryStep::User {
+            id: format!("{}:usr", turn.turn_id),
+            timestamp: ts.clone(),
+        });
+    }
+
+    if !turn.attachments.is_empty() || has_documents {
+        let names = turn
+            .attachments
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        steps.push(TrajectoryStep::Context {
+            id: format!("{}:ctx:att", turn.turn_id),
+            event: ContextStepKind::Attachment,
+            summary: format!("Attached {} file(s): {}", turn.attachments.len(), names),
+            detail: Some(names),
+            timestamp: ts,
+        });
+    }
+
+    steps
 }
 
 fn resolve_git_common_dir(workspace_dir: &Path) -> Option<PathBuf> {
